@@ -38,6 +38,12 @@ def schemaSql : String := "
     UNIQUE (source, external_id)
   );
   CREATE INDEX IF NOT EXISTS decision_waiting ON decision (status, due, asked_at);
+  -- The owner's sessions, by the SHA-256 of the cookie's token.
+  CREATE TABLE IF NOT EXISTS session (
+    hash TEXT PRIMARY KEY,
+    sub TEXT NOT NULL,
+    expires INTEGER NOT NULL
+  );
 "
 
 def schemaVersion : Nat := 1
@@ -216,5 +222,19 @@ def reconcile (db : Conn) (source : String) (stillOpen : Array String) (now : In
     db exec!"UPDATE decision SET status = 'resolved', updated_at = {i64 now}
       WHERE id = {id} AND status = 'open'"
   pure (gone.map (·.1))
+
+/-! ## Sessions -/
+
+def createSession (db : Conn) (hash sub : String) (expires : Int) : IO Unit := do
+  db exec!"INSERT INTO session (hash, sub, expires) VALUES ({hash}, {sub}, {i64 expires})"
+
+/-- Whose a live session is; ended ones are cleared on the way. -/
+def sessionOwner? (db : Conn) (hash : String) (now : Int) : IO (Option String) := do
+  db exec!"DELETE FROM session WHERE expires <= {i64 now}"
+  let rows ← (← db query!"SELECT sub FROM session WHERE hash = {hash}" as String).toArray
+  pure rows[0]?
+
+def endSession (db : Conn) (hash : String) : IO Unit := do
+  db exec!"DELETE FROM session WHERE hash = {hash}"
 
 end Krisis.Db

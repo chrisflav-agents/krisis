@@ -9,19 +9,26 @@ function token() {
   return localStorage.getItem(tokenKey);
 }
 
+// Signed in through the identity provider, the session is a cookie the browser sends by itself;
+// a token, where there is no sign-in, goes in the header.
 async function api(method, path, body) {
+  const headers = body === undefined ? {} : { "Content-Type": "application/json" };
+  if (token()) headers.Authorization = "Bearer " + token();
   const res = await fetch("/api/" + path, {
     method,
-    headers: Object.assign(
-      { Authorization: "Bearer " + token() },
-      body === undefined ? {} : { "Content-Type": "application/json" }),
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  // 401: no such token; 403 on the list: a token, but not the owner's.
+  // 401: not signed in, or no such token; 403 on the list: a token, but not the owner's. A
+  // stored token that no longer works is forgotten, and the request tried once more without it,
+  // which a session may answer.
   if (res.status === 401 || (res.status === 403 && path === "decisions")) {
-    localStorage.removeItem(tokenKey);
-    showSignin();
+    if (token()) {
+      localStorage.removeItem(tokenKey);
+      return api(method, path, body);
+    }
+    showSignin(data.signIn);
     throw new Error("sign in again");
   }
   if (!res.ok) throw new Error(data.error || res.statusText);
@@ -33,8 +40,15 @@ function showError(e) {
   $("error").hidden = !e;
 }
 
-function showSignin() {
-  $("signin").hidden = false;
+// Where the server names a sign-in, a link to it; else the box for a token.
+function showSignin(signIn) {
+  if (signIn) {
+    $("signin-link").href = signIn;
+    $("signin-link").hidden = false;
+  } else {
+    $("signin").hidden = false;
+  }
+  $("signout").hidden = true;
   $("list").replaceChildren();
   $("count").textContent = "";
 }
@@ -106,7 +120,6 @@ function render(decision) {
 }
 
 async function refresh() {
-  if (!token()) return showSignin();
   try {
     const { decisions } = await api("GET", "decisions");
     const open = new Set(
@@ -119,6 +132,11 @@ async function refresh() {
       return li;
     });
     $("list").replaceChildren(...items);
+    $("signin-link").hidden = true;
+    $("signin").hidden = true;
+    // A session can be ended here; a token is ended by forgetting it.
+    const me = await api("GET", "me");
+    $("signout").hidden = !me.session;
     $("empty").hidden = decisions.length > 0;
     $("count").textContent = decisions.length ? String(decisions.length) : "";
     document.title = decisions.length ? "(" + decisions.length + ") krisis" : "krisis";
@@ -133,6 +151,15 @@ $("signin").addEventListener("submit", (event) => {
   $("token").value = "";
   $("signin").hidden = true;
   refresh();
+});
+
+$("signout").addEventListener("click", async () => {
+  try {
+    await api("DELETE", "session");
+  } catch (e) {
+    // Signed out either way: the page forgets the session below.
+  }
+  showSignin("/login");
 });
 
 // Kept current while shown, except while a decision is open: rebuilding the list would throw

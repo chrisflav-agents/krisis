@@ -59,8 +59,8 @@ looks. Telling it sooner is for later; polling first.
 - One page, phone first: the open list; a question opens to its body, its options and a text
   box; an approval opens to its summary and a button to the page where it is decided.
 - The page refreshes the list every 15 s while it is open.
-- Until sign-in through an identity provider (OpenID Connect) exists, the owner is a token the
-  page asks for once and keeps in the browser.
+- The owner signs in through an OpenID Connect provider: krisis keeps no password. Where there
+  is no provider, the owner is a token the page asks for once and keeps in the browser.
 - Later: the page updates when the list changes (server-sent events), and a count for a badge
   elsewhere.
 
@@ -78,10 +78,24 @@ decided here, so a compromised krisis can mislead but cannot approve.
 
 The page is three fixed files; no request path is ever joined onto a directory.
 
+Signing in is the authorization code flow with PKCE. `/login` makes a fresh `state`, `nonce`
+and code verifier and keeps them in the browser, in an `HttpOnly` cookie for ten minutes, so
+there is nothing on the server for strangers' sign-ins to crowd out; `/callback` reads them
+back, only in that browser and only for that `state`, then exchanges the code at the provider's
+token endpoint. The ID token that comes back is read, not verified: it arrives over TLS in
+answer to krisis's own request (OpenID Connect Core §3.1.3.7), so what is checked is that it is
+meant for this sign-in — issuer, audience, expiry, nonce, the level of the sign-in when one is
+required — and that its `sub` is one of the configured owners, now as well as when the session
+began. The session is a random token in an `HttpOnly`, `SameSite=Strict` cookie, kept only as a
+hash; a change made with it must carry the page's own `Origin`. Over TLS both cookies are
+`__Host-` ones, which no sibling site can set.
+
 ## 6. The API
 
-Every request carries `Authorization: Bearer <token>`; the configuration holds only SHA-256
-hashes of the tokens (`krisis new-token`).
+An asker's request carries `Authorization: Bearer <token>`, and so may the owner's; the
+configuration holds only SHA-256 hashes of the tokens (`krisis new-token`). The owner's page
+uses the session cookie instead. A request without either is a 401, which names `/login` when
+there is a provider.
 
 An asker — its name is the `source` of what it asks:
 
@@ -101,6 +115,10 @@ The owner:
 | `GET /api/decisions` | what is waiting |
 | `GET /api/decisions/<id>` | one decision |
 | `POST /api/decisions/<id>/answer` | `{"revision": n, "answer": "…"}`; 409 if the question changed |
+| `DELETE /api/session` | sign out |
+
+Signing in: `GET /login` sends the browser to the provider; the provider sends it back to
+`GET /callback`, which is `<publicOrigin>/callback`, the redirect URI to register.
 
 An asker cannot read the list or answer; the owner cannot ask. A refused transition is a 409
 with the decision as it now stands.
@@ -115,6 +133,15 @@ A JSON file, `--config` (default `config.json`):
   "port": 8095,
   "dbPath": "krisis.db",
   "staticDir": "static",
+  "publicOrigin": "https://decisions.example.org",
+  "oidc": {
+    "issuer": "https://id.example.org",
+    "clientId": "krisis",
+    "clientSecretFile": "/run/secrets/krisis-client",
+    "owners": ["<the owner's sub at the provider>"],
+    "acr": ["phr", "phrh"],
+    "sessionHours": 12
+  },
   "ownerTokenHash": "<sha-256 hex>",
   "askers": [
     { "name": "approvals", "tokenHash": "<sha-256 hex>",
@@ -124,5 +151,11 @@ A JSON file, `--config` (default `config.json`):
 }
 ```
 
-Only `ownerTokenHash` is required. Each hash comes from its own `krisis new-token`, which
-prints a token and its hash; no two principals may share a token.
+The owner needs a way in: `oidc` (with `publicOrigin`), `ownerTokenHash`, or both. Within
+`oidc`, `issuer`, `clientId` and `owners` are required; without `clientSecretFile` the client is
+a public one, held to PKCE alone. `acr` lists the sign-in levels accepted, each as the provider
+writes it in its ID tokens and stronger ones included, since a provider may sign in at more than
+was asked: they are asked of the provider as `acr_values` and required of the ID token, since a
+request that only asks can be edited on its way through the browser. A sign-in by anyone not among the `owners` is refused with
+their `sub`, which is how the first owner finds theirs. Each hash comes from its own
+`krisis new-token`, which prints a token and its hash; no two principals may share a token.

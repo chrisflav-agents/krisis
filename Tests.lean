@@ -116,6 +116,118 @@ def page (s : Suite) : IO Unit := do
   s.eq "a climb is the page" (Server.staticFile ["..", "config.json"]) "index.html"
   s.eq "the database is the page" (Server.staticFile ["krisis.db"]) "index.html"
 
+def signIn (s : Suite) : IO Unit := do
+  IO.println "signing in"
+  let b64 (t : String) := Encoding.base64url t.toUTF8
+  s.eq "base64url, RFC 4648" [b64 "f", b64 "fo", b64 "foo", b64 "foob", b64 "fooba", b64 "foobar"]
+    ["Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"]
+  s.eq "the URL alphabet" (Encoding.base64url (ByteArray.mk #[0xfb, 0xff])) "-_8"
+  s.check "and back"
+    ((Encoding.unbase64url "Zm9vYmE").map (String.fromUTF8? ·) == some (some "fooba"))
+  s.check "not the standard alphabet" (Encoding.unbase64url "+/8").isNone
+  s.check "no bits left over" (Encoding.unbase64url "Zh").isNone
+  s.eq "PKCE S256, RFC 7636 appendix B"
+    (Oidc.challengeOf "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+  s.eq "percent-encoding" (Encoding.percentEncode "a b&c=d/é~") "a%20b%26c%3Dd%2F%C3%A9~"
+
+  let h1 := Crypto.sha256Hex "one"
+  let parse (text : String) := Json.parse text >>= Config.ofJson
+  let oidc := "\"oidc\": {\"issuer\": \"https://id.example.org\", \"clientId\": \"krisis\",
+    \"owners\": [\"abc\"]}"
+  s.check "sign-in alone" (parse s!"\{\"publicOrigin\": \"https://k.example.org\", {oidc}}"
+    matches .ok _)
+  s.check "sign-in needs the page's origin" (parse s!"\{{oidc}}" matches .error _)
+  s.check "an origin is an origin"
+    (parse s!"\{\"publicOrigin\": \"https://k.example.org/x\", {oidc}}" matches .error _)
+  s.check "the owner needs a way in" (parse "{\"askers\": []}" matches .error _)
+  s.check "a token alone still does" (parse s!"\{\"ownerTokenHash\": \"{h1}\"}" matches .ok _)
+  s.check "no owners, no sign-in" (parse "{\"publicOrigin\": \"https://k.example.org\",
+    \"oidc\": {\"issuer\": \"https://id.example.org\", \"clientId\": \"k\", \"owners\": []}}"
+    matches .error _)
+  s.check "an issuer over plain http elsewhere" (parse
+    "{\"publicOrigin\": \"https://k.example.org\",
+    \"oidc\": {\"issuer\": \"http://id.example.org\", \"clientId\": \"k\", \"owners\": [\"a\"]}}"
+    matches .error _)
+
+  let c : OidcConfig := { issuer := "https://id.example.org", clientId := "krisis",
+                          owners := #["abc"] }
+  let claims (extra : List (String × Json)) : Json :=
+    let base : List (String × Json) := [("iss", "https://id.example.org"), ("aud", "krisis"),
+      ("exp", (2000 : Int)), ("nonce", "n1"), ("sub", "abc")]
+    Json.mkObj (base.filter (fun (k, _) => !extra.any (·.1 == k)) ++ extra)
+  s.check "an ID token for this sign-in"
+    ((Oidc.check c (claims []) "n1" 1000).toOption == some "abc")
+  s.check "another issuer" (Oidc.check c (claims [("iss", "https://evil.example")]) "n1" 1000
+    matches .error _)
+  s.check "another client" (Oidc.check c (claims [("aud", "other")]) "n1" 1000 matches .error _)
+  s.check "this client among others, named as azp" ((Oidc.check c
+    (claims [("aud", toJson #["other", "krisis"]), ("azp", "krisis")]) "n1" 1000).toOption ==
+    some "abc")
+  s.check "among others, without azp" (Oidc.check c
+    (claims [("aud", toJson #["other", "krisis"])]) "n1" 1000 matches .error _)
+  s.check "expired" (Oidc.check c (claims []) "n1" 2000 matches .error _)
+  s.check "another sign-in's" (Oidc.check c (claims []) "n2" 1000 matches .error _)
+  s.check "no nonce" (Oidc.check c (Json.mkObj [("iss", "https://id.example.org"),
+    ("aud", "krisis"), ("exp", (2000 : Int)), ("sub", "abc")]) "n1" 1000 matches .error _)
+  let jwt := "eyJhbGciOiJub25lIn0." ++ Encoding.base64url (claims []).compress.toUTF8 ++ ".sig"
+  s.check "a JWT's claims" ((Oidc.claimsOf jwt).toOption.map (·.compress) ==
+    some (claims []).compress)
+  s.check "not a JWT" (Oidc.claimsOf "abc" matches .error _)
+
+  let doc (iss auth : String) : Json := Json.mkObj [("issuer", iss),
+    ("authorization_endpoint", auth), ("token_endpoint", "https://id.example.org/token")]
+  s.check "discovery" (Oidc.endpointsOf c (doc "https://id.example.org"
+    "https://id.example.org/authorize") matches .ok _)
+  s.check "discovery of another issuer" (Oidc.endpointsOf c (doc "https://evil.example"
+    "https://id.example.org/authorize") matches .error _)
+  s.check "an endpoint over http" (Oidc.endpointsOf c (doc "https://id.example.org"
+    "http://id.example.org/authorize") matches .error _)
+  let e : Oidc.Endpoints :=
+    { authorization := "https://id.example.org/authorize", token := "" }
+  let p : Oidc.Login := { state := "s", nonce := "n", verifier := "v" }
+  let url := Oidc.authorizeUrl c e "https://k.example.org" p
+  let expected := "https://id.example.org/authorize?response_type=code&client_id=krisis" ++
+    "&redirect_uri=https%3A%2F%2Fk.example.org%2Fcallback&scope=openid&state=s&nonce=n" ++
+    "&code_challenge=" ++ Oidc.challengeOf "v" ++ "&code_challenge_method=S256"
+  s.eq "the authorize URL" url expected
+
+  s.check "https" (secureUrl "https://id.example.org/token")
+  s.check "loopback with a port" (secureUrl "http://127.0.0.1:8080/token" &&
+    secureUrl "http://localhost:1")
+  s.check "not plain http elsewhere" !(secureUrl "http://id.example.org/token")
+  s.check "no user part" !(secureUrl "http://localhost:1@evil.example/token" ||
+    secureUrl "http://127.0.0.1:80@evil.example/" || secureUrl "https://a@id.example.org/")
+  s.check "no other host after loopback" !(secureUrl "http://127.0.0.1.evil.example:1/" ||
+    secureUrl "http://localhost:1evil/")
+
+  let l : Oidc.Login := { state := Encoding.base64url (ByteArray.mk (Array.replicate 32 1))
+                          nonce := Encoding.base64url (ByteArray.mk (Array.replicate 32 2))
+                          verifier := Encoding.base64url (ByteArray.mk (Array.replicate 32 3)) }
+  s.check "the login cookie, and back" (Oidc.Login.decode l.encode == some l)
+  s.check "not a login cookie" ((Oidc.Login.decode "a.b.c").isNone &&
+    (Oidc.Login.decode (l.encode ++ ".x")).isNone)
+
+  let strict : OidcConfig := { c with acr := #["phr", "phrh"] }
+  s.check "a level asked for" ((Oidc.check strict (claims [("acr", "phr")]) "n1" 1000).toOption ==
+    some "abc")
+  s.check "a weaker level" (Oidc.check strict (claims [("acr", "mfa")]) "n1" 1000
+    matches .error _)
+  s.check "no level said" (Oidc.check strict (claims []) "n1" 1000 matches .error _)
+  let strictUrl := Oidc.authorizeUrl strict e "https://k.example.org" p
+  s.check "levels are asked for" ((strictUrl.splitOn "&acr_values=phr%20phrh").length == 2)
+
+  s.eq "an error code" (Server.errorCode "access_denied") "access_denied"
+  s.eq "not a message" (Server.errorCode "Call +1 555 0100") "an error"
+
+  let headers (cookie : String) : String → Option String := fun k =>
+    if k == "cookie" then some cookie else none
+  s.eq "a cookie" (Server.cookieOf (headers "a=1; krisis_session=x=y; b=2") "krisis_session")
+    (some "x=y")
+  s.eq "the first of two" (Server.cookieOf (headers "k=1; k=2") "k") (some "1")
+  s.eq "a cookie whose name ends another's" (Server.cookieOf (headers "xkrisis_session=1")
+    "krisis_session") none
+
 /-- Ask, and expect it to be taken. -/
 def askOk (db : Db.Conn) (source ext : String) (a : Asked) (now : Int) : IO Decision := do
   match ← Db.ask db source ext a now with
@@ -197,6 +309,14 @@ def store (s : Suite) : IO Unit := do
     s.check s!"the {Db.maxOpenPerSource + 1}st is refused" full
     s.eq s!"{Db.maxOpenPerSource} wait" ((← Db.waiting db 306).filter (·.source == "flood")).size
       Db.maxOpenPerSource
+    -- Sessions.
+    Db.createSession db "h1" "abc" 400
+    s.eq "a session, and whose" (← Db.sessionOwner? db "h1" 399) (some "abc")
+    s.eq "not another" (← Db.sessionOwner? db "h2" 399) none
+    s.eq "until it ends" (← Db.sessionOwner? db "h1" 400) none
+    Db.createSession db "h3" "abc" 500
+    Db.endSession db "h3"
+    s.eq "or is signed out" (← Db.sessionOwner? db "h3" 401) none
   finally
     for suffix in ["", "-shm", "-wal"] do
       try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()
@@ -208,6 +328,7 @@ def main : IO UInt32 := do
   askers s
   config s
   page s
+  signIn s
   store s
   let failures ← s.failures.get
   if failures.isEmpty then
