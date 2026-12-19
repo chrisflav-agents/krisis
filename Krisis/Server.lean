@@ -318,6 +318,7 @@ def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
       |>.header! "Cache-Control" "private, no-store"
       |>.header! "X-Content-Type-Options" "nosniff"
       |>.header! "X-Frame-Options" "DENY"
+      |>.header! "Content-Security-Policy" "sandbox; default-src 'none'"
       |>.header! "Referrer-Policy" "no-referrer").fromBytes bytes
   else
   (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status
