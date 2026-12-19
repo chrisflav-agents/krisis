@@ -31,7 +31,8 @@ def discover (db : Db.Conn) (s : Notify.Settings) (z : Notify.Zone) (now : Int) 
   let notices := decisions.map (Notify.decisionNotice · now) ++
     docs.flatMap (s.documentNotices z · now)
   let known ← Db.knownNotices db (notices.map (·.key))
-  let fresh := notices.filter (!known.contains ·.key)
+  let fresh := s.admitUrgent (← Db.recentUrgent db (now - Notify.urgentWindow))
+    (notices.filter (!known.contains ·.key))
   for n in fresh do Db.addNotice db n (s.deliverAt z n now) now
   return fresh.size
 
@@ -40,7 +41,7 @@ def discover (db : Db.Conn) (s : Notify.Settings) (z : Notify.Zone) (now : Int) 
 def collect (db : Db.Conn) (now : Int) : IO (Array Notify.DueNotice × Array String) := do
   let mut due := #[]
   let mut stale := #[]
-  for (key, ref, digest, deliverAt) in ← Db.dueNotices db now do
+  for (key, ref, digest, deliverAt, urgent) in ← Db.dueNotices db now do
     let current : Option Notify.Due ← match key.splitOn ":" with
       | ["decision", _] => do
         let d ← Db.get? db ref
@@ -51,7 +52,7 @@ def collect (db : Db.Conn) (now : Int) : IO (Array Notify.DueNotice × Array Str
           (kind == "pin" || now < d.pushed.starts)) |>.map (.document · (kind == "pin"))
       | _ => pure none
     match current with
-    | some c => due := due.push { key, digest, due := c, deliverAt }
+    | some c => due := due.push { key, digest, due := c, deliverAt, urgent }
     | none => stale := stale.push key
   return (due, stale)
 

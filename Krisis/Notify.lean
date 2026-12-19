@@ -13,8 +13,10 @@ document is needed today -- and the owner's settings say when they hear of it:
 
 Settings go by kind (`Topic`) and can be overridden for one source, or for one source and kind.
 An urgent decision is told at once whatever the digest and quiet hours say; muting still
-silences it. A hold never makes a document's notice late for what it is about: a reminder that
-quiet hours would hold past the document's start comes when it is due.
+silences it. A source gets `maxUrgentPerWindow` urgent notices an `urgentWindow`; beyond that,
+and from a source the owner refused urgency, an urgent decision is told as any other. A hold
+never makes a document's notice late for what it is about: a reminder that quiet hours would
+hold past the document's start comes when it is due.
 
 Everything here is pure; the time zone is a function from an instant to its offset, which the
 caller reads from the system's time zone database (`Krisis.Notifier`).
@@ -92,6 +94,8 @@ structure Settings where
   pinToday : Bool := true
   /-- When the day's documents are pinned, minutes after local midnight. -/
   morning : Nat := 7 * 60
+  /-- Sources whose urgent decisions are told as any other. -/
+  refuseUrgent : Array String := #[]
   deriving BEq, Repr, Inhabited
 
 def Settings.kindMode (s : Settings) (topic : Topic) : Mode :=
@@ -189,6 +193,34 @@ structure Notice where
   deadline : Option Int := none
   deriving BEq, Repr, Inhabited
 
+/-- How many urgent notices a source gets within `urgentWindow`; more are told as any other, so
+    that an agent cannot keep the owner's phone ringing through the night. -/
+def maxUrgentPerWindow : Nat := 3
+
+/-- Seconds. -/
+def urgentWindow : Int := 3600
+
+/-- Whether the owner lets a source's decisions be urgent. -/
+def Settings.allowsUrgent (s : Settings) (source : String) : Bool :=
+  !s.refuseUrgent.contains source
+
+/-- The notices, those urgent kept urgent only if the owner allows it of their source and the
+    source has not had `maxUrgentPerWindow` within the window. `recent`: the sources of the
+    urgent notices already in the window, one entry each. -/
+def Settings.admitUrgent (s : Settings) (recent : Array String) (notices : Array Notice) :
+    Array Notice := Id.run do
+  let mut seen := recent
+  let mut out := #[]
+  for n in notices do
+    if !n.urgent then
+      out := out.push n
+    else if s.allowsUrgent n.source && (seen.filter (· == n.source)).size < maxUrgentPerWindow then
+      seen := seen.push n.source
+      out := out.push n
+    else
+      out := out.push { n with urgent := false }
+  return out
+
 /-- When a notice goes out, seen at `now`, and whether it goes in a digest; none: never. -/
 def Settings.deliverAt (s : Settings) (z : Zone) (n : Notice) (now : Int) :
     Option (Int × Bool) :=
@@ -274,9 +306,11 @@ def clip (n : Nat) (s : String) : String :=
 def firstLine (n : Nat) (s : String) : String :=
   clip n (((s.splitOn "\n").find? (!·.trimAscii.isEmpty)).getD "").trimAscii.toString
 
-def ofDecision (d : Decision) (now : Int) : Message :=
+/-- A decision's notification; urgent if it was asked so and (`admitted`) its notice was let
+    be. -/
+def ofDecision (d : Decision) (now : Int) (admitted : Bool := true) : Message :=
   let a := d.asked
-  let urgent := a.urgency == .urgent
+  let urgent := a.urgency == .urgent && admitted
   let what := match a.kind with
     | .question => if urgent then "urgent question" else "question"
     | .approval => "approval"
@@ -324,6 +358,12 @@ def digestOf (titles : Array String) (now : Int) : Message :=
     body := "\n".intercalate (shown.map (clip 80 ·)).toList ++ more, url := "/", timestamp := now
     ttl := 86400 }
 
+/-- One urgent notification for several urgent decisions: it wakes the device and stays. -/
+def urgentOf (titles : Array String) (now : Int) : Message :=
+  let m := digestOf titles now
+  { m with tag := "urgent", title := s!"{titles.size} urgent decisions", requireInteraction := true
+           urgent := true, ttl := 7 * 86400 }
+
 def Message.toJson (m : Message) : Json :=
   Json.mkObj [
     ("tag", m.tag), ("title", m.title), ("body", m.body), ("url", m.url),
@@ -357,6 +397,8 @@ structure DueNotice where
   due : Due
   /-- When it was to go out. -/
   deliverAt : Int := 0
+  /-- Whether it was let be urgent (`Settings.admitUrgent`). -/
+  urgent : Bool := false
   deriving Inhabited
 
 /-- More decisions than this at once, and those that are not urgent come as one. -/
@@ -364,7 +406,7 @@ def maxSingles : Nat := 3
 
 /-- The messages of the notices due now, each with the keys it delivers: each document once,
     its reminder before its pin; what waited for a digest together; and a burst of decisions
-    as one. -/
+    as one, the urgent ones as one urgent message. -/
 def Settings.plan (s : Settings) (z : Zone) (now : Int) (due : Array DueNotice) :
     Array (Message × Array String) := Id.run do
   let mut out : Array (Message × Array String) := #[]
@@ -383,15 +425,18 @@ def Settings.plan (s : Settings) (z : Zone) (now : Int) (due : Array DueNotice) 
     out := out.push (s.ofDocument z d now pin, mine.map (·.1))
   -- Decisions: urgent ones alone; the rest alone if few, else together.
   let decisions := single.filterMap fun n => match n.due with
-    | .decision d => some (n.key, d)
+    | .decision d => some (n.key, d, n.urgent && d.asked.urgency == .urgent)
     | _ => none
-  let urgent := decisions.filter (·.2.asked.urgency == .urgent)
-  let rest := decisions.filter (·.2.asked.urgency != .urgent)
-  for (k, d) in urgent do out := out.push (ofDecision d now, #[k])
-  if rest.size > maxSingles then
-    out := out.push (digestOf (rest.map (·.2.asked.title)) now, rest.map (·.1))
+  let urgent := decisions.filter (·.2.2)
+  let rest := decisions.filter (!·.2.2)
+  if urgent.size > maxSingles then
+    out := out.push (urgentOf (urgent.map (·.2.1.asked.title)) now, urgent.map (·.1))
   else
-    for (k, d) in rest do out := out.push (ofDecision d now, #[k])
+    for (k, d, _) in urgent do out := out.push (ofDecision d now, #[k])
+  if rest.size > maxSingles then
+    out := out.push (digestOf (rest.map (·.2.1.asked.title)) now, rest.map (·.1))
+  else
+    for (k, d, _) in rest do out := out.push (ofDecision d now (admitted := false), #[k])
   -- The digest.
   let titleOf : Due → String
     | .decision d => d.asked.title
@@ -399,7 +444,7 @@ def Settings.plan (s : Settings) (z : Zone) (now : Int) (due : Array DueNotice) 
   if digested.size == 1 then
     let n := digested[0]!
     let m := match n.due with
-      | .decision d => ofDecision d now
+      | .decision d => ofDecision d now (admitted := false)
       | .document d pin => s.ofDocument z d now pin
     out := out.push (m, #[n.key])
   else if digested.size > 1 then
@@ -441,7 +486,8 @@ def Settings.toJson (s : Settings) : Json :=
     ("time_zone", s.timeZone),
     ("lead_minutes", Json.mkObj (s.leads.map fun (k, l) => (k.name, Json.num (l / 60 : Nat)))),
     ("pin_today", s.pinToday),
-    ("morning", showClock s.morning)]
+    ("morning", showClock s.morning),
+    ("refuse_urgent", Lean.toJson s.refuseUrgent)]
 
 def Settings.ofJson (j : Json) : Except String Settings := do
   let d : Settings := {}
@@ -496,7 +542,13 @@ def Settings.ofJson (j : Json) : Except String Settings := do
   let morning ← match morning with
     | none => pure d.morning
     | some m => clock "'morning'" m
+  let refuse : Option (Array String) ← optField j "refuse_urgent"
+  let refuseUrgent := (refuse.getD #[]).toList.eraseDups.toArray
+  if refuseUrgent.size > maxSourceRules then
+    throw s!"at most {maxSourceRules} sources refused urgency"
+  if refuseUrgent.any (fun r => r.isEmpty || r.length > 100) then
+    throw "'refuse_urgent' names sources"
   pure { modes, sources, digestAt, quiet, timeZone := zone, leads, pinToday := pin.getD true
-         morning }
+         morning, refuseUrgent }
 
 end Krisis.Notify

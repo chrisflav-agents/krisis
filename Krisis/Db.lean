@@ -93,14 +93,16 @@ def schemaSql : String := "
     value TEXT NOT NULL
   );
   -- What the owner is told of, once each (`Notify.Notice`): when it goes out, and whether it
-  -- has. `deliver_at` NULL is never (muted).
+  -- has. `deliver_at` NULL is never (muted). `urgent`: it was let be urgent.
   CREATE TABLE IF NOT EXISTS notice (
     key TEXT PRIMARY KEY,
     ref TEXT NOT NULL,
     due_at INTEGER NOT NULL,
     deliver_at INTEGER,
     digest INTEGER NOT NULL,
-    sent_at INTEGER
+    sent_at INTEGER,
+    source TEXT NOT NULL DEFAULT '',
+    urgent INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS notice_pending ON notice (sent_at, deliver_at);
 "
@@ -113,6 +115,10 @@ def migrate (db : Conn) : IO Unit := do
   let cols ← (← db query!"SELECT name FROM pragma_table_info('decision')" as String).toArray
   if !cols.contains "urgency" then
     db.exec "ALTER TABLE decision ADD COLUMN urgency TEXT NOT NULL DEFAULT 'normal'"
+  let cols ← (← db query!"SELECT name FROM pragma_table_info('notice')" as String).toArray
+  if !cols.contains "urgent" then
+    db.exec "ALTER TABLE notice ADD COLUMN source TEXT NOT NULL DEFAULT ''"
+    db.exec "ALTER TABLE notice ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0"
 
 def connect (path : System.FilePath) : IO Conn := do
   let db ← SQLite.openWith path .readWriteCreate (busyTimeoutMs := 10000)
@@ -558,24 +564,36 @@ def knownNotices (db : Conn) (keys : Array String) : IO (Array String) := do
     if !rows.isEmpty then known := known.push k
   return known
 
+/-- A flag as its column holds it. (Written inline as `if … then 1 else 0`, it was stored as 0
+    either way.) -/
+private def flag (b : Bool) : Int64 := if b then 1 else 0
+
 /-- Record a notice: to go out at `deliverAt` (in a digest or not), or, muted, never. -/
 def addNotice (db : Conn) (n : Notify.Notice) (deliver : Option (Int × Bool)) (now : Int) :
     IO Unit := do
   match deliver with
   | some (at_, digest) =>
-    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at)
-      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, {i64 at_}, {if digest then 1 else 0}, NULL)"
+    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at, source,
+        urgent)
+      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, {i64 at_}, {flag digest}, NULL, {n.source},
+        {flag n.urgent})"
   | none =>
-    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at)
-      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, NULL, 0, {i64 now})"
+    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at, source,
+        urgent)
+      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, NULL, 0, {i64 now}, {n.source}, 0)"
 
-/-- The notices due by `now` and not yet sent: key, what it is about, whether for a digest, and
-    when it was to go out. -/
-def dueNotices (db : Conn) (now : Int) : IO (Array (String × String × Bool × Int)) := do
-  let rows ← (← db query!"SELECT key, ref, digest, deliver_at FROM notice
+/-- The sources of the urgent notices due since `since`, one entry each. -/
+def recentUrgent (db : Conn) (since : Int) : IO (Array String) := do
+  (← db query!"SELECT source FROM notice WHERE urgent = 1 AND due_at > {i64 since}"
+    as String).toArray
+
+/-- The notices due by `now` and not yet sent: key, what it is about, whether for a digest,
+    when it was to go out, and whether it is urgent. -/
+def dueNotices (db : Conn) (now : Int) : IO (Array (String × String × Bool × Int × Bool)) := do
+  let rows ← (← db query!"SELECT key, ref, digest, deliver_at, urgent FROM notice
     WHERE sent_at IS NULL AND deliver_at <= {i64 now} ORDER BY deliver_at, key"
-    as (String × String × Int64 × Int64)).toArray
-  pure (rows.map fun (k, r, d, a) => (k, r, d != 0, a.toInt))
+    as (String × String × Int64 × Int64 × Int64)).toArray
+  pure (rows.map fun (k, r, d, a, u) => (k, r, d != 0, a.toInt, u != 0))
 
 def markSent (db : Conn) (keys : Array String) (now : Int) : IO Unit := do
   for k in keys do

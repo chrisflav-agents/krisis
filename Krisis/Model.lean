@@ -79,7 +79,9 @@ def Status.step (kind : Kind) : Status → Event → Option Status
   | _, _ => none
 
 /-- How soon the owner should hear of a decision. An urgent one is notified at once, whatever
-    the owner's digest and quiet hours say; only muting its source or kind silences it. -/
+    the owner's digest and quiet hours say; only muting its source or kind silences it. A
+    source's urgency is capped and can be refused by the owner (`Notify.Settings.admitUrgent`):
+    an agent saying so is not enough. -/
 inductive Urgency where
   | normal
   | urgent

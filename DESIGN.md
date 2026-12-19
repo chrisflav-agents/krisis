@@ -284,6 +284,11 @@ out. The owner's settings (on the page, under Notifications) say when:
   what comes at once waits for their end, and a digest time within them is skipped;
 - an **urgent** question comes at once, whatever the digest and quiet hours say; "never" still
   silences its source or kind, so an agent cannot get round a mute by calling everything urgent;
+- a source gets at most three urgent notifications an hour (`Notify.maxUrgentPerWindow`); beyond
+  that its urgent questions are told as any other, digest and quiet hours included, so an agent
+  cannot keep the phone ringing through the night either. The owner can refuse a source urgency
+  altogether (the "Urgent" box of its row, `refuse_urgent` in the settings); it is allowed by
+  default;
 - a document's reminder comes its own `remind` seconds before it starts, or the owner's lead
   time for its kind (a ticket an hour, a meeting ten minutes, a booking or a form a day); a hold
   never makes it late for what it is about: one that quiet hours would hold past the document's
@@ -294,7 +299,8 @@ out. The owner's settings (on the page, under Notifications) say when:
 Each thing has one notification, tagged with its id, so a reminder replaces the morning's pin
 and an update replaces what it updates. A notice about something that closed or moved before
 it went out is dropped; a document moved to another time is reminded of anew. More than three
-decisions at once come as one, urgent ones apart. The page, when it is opened, takes down the
+decisions at once come as one, urgent ones apart; more than three urgent ones at once come as
+one urgent notification. The page, when it is opened, takes down the
 notifications of what is no longer waiting, and the digest; the service worker takes down a
 document's when it shows another after the document is past.
 

@@ -588,13 +588,23 @@ function fillSettings(n) {
     select.dataset.topic = t;
     return select;
   }))];
+  rows[0].append(document.createElement("td"));
   for (const source of n.sources) {
-    rows.push(modeRow(source, topics.map((t) => {
+    const row = modeRow(source, topics.map((t) => {
       const select = modeSelect(sourceMode(s, source, t), true);
       select.dataset.topic = t;
       select.dataset.source = source;
       return select;
-    })));
+    }));
+    const urgent = document.createElement("input");
+    urgent.type = "checkbox";
+    urgent.checked = !s.refuse_urgent.includes(source);
+    urgent.dataset.source = source;
+    urgent.setAttribute("aria-label", `urgent questions from ${source}`);
+    const td = document.createElement("td");
+    td.append(urgent);
+    row.append(td);
+    rows.push(row);
   }
   $("modes").querySelector("tbody").replaceChildren(...rows);
   $("digest-at").value = s.digest_at.join(", ");
@@ -631,6 +641,16 @@ function readSettings() {
         mode: select.value });
     }
   }
+  // A source no longer listed keeps its refusal.
+  const listed = new Set();
+  const refuseUrgent = [];
+  for (const input of $("modes").querySelectorAll("input[type=checkbox]")) {
+    listed.add(input.dataset.source);
+    if (!input.checked) refuseUrgent.push(input.dataset.source);
+  }
+  for (const source of notifications.settings.refuse_urgent) {
+    if (!listed.has(source)) refuseUrgent.push(source);
+  }
   const leads = {};
   for (const input of $("leads").querySelectorAll("input")) {
     leads[input.dataset.kind] = Math.max(0, Math.round(Number(input.value) || 0));
@@ -646,6 +666,7 @@ function readSettings() {
     lead_minutes: leads,
     pin_today: $("pin-today").checked,
     morning: $("morning").value || "07:00",
+    refuse_urgent: refuseUrgent,
   };
 }
 

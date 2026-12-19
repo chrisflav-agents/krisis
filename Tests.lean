@@ -821,6 +821,19 @@ def policy (s : Suite) : IO Unit := do
   s.eq "the morning's, after the evening's" (digest.deliverAt z q10 (hm 19 0)) (some (hm 33 0, true))
   s.eq "an urgent one does not wait for the digest"
     (digest.deliverAt z { u with dueAt := at10 } at10) (some (at10, false))
+  -- No more than three urgent ones an hour from a source, and none from a source refused.
+  let us := (List.range 5).toArray.map fun i =>
+    Notify.decisionNotice (decisionAt s!"u{i}" (if i == 4 then "mail" else "ops") urgentQuestion at23) at23
+  s.eq "three urgent an hour from a source; the next as any other"
+    (({ : Notify.Settings }.admitUrgent #[] us).map (·.urgent)) #[true, true, true, false, true]
+  s.eq "counting those already told within the hour"
+    (({ : Notify.Settings }.admitUrgent #["ops", "ops"] us).map (·.urgent))
+    #[true, false, false, false, true]
+  let refused : Notify.Settings := { quiet := some (22 * 60, 7 * 60), refuseUrgent := #["ops"] }
+  s.eq "a source the owner refused urgency"
+    ((refused.admitUrgent #[] us).map (·.urgent)) #[false, false, false, false, true]
+  s.eq "waits for the end of the quiet hours"
+    (quiet.deliverAt z (refused.admitUrgent #[] #[u])[0]! at23) (some (hm 31 0, false))
   let quietDigest := { digest with quiet := some (17 * 60, 8 * 60) }
   s.eq "a digest time in quiet hours is skipped" (quietDigest.deliverAt z q10 at10)
     (some (hm 33 0, true))
@@ -906,7 +919,10 @@ def policy (s : Suite) : IO Unit := do
   s.check "however it is made up" ((wide.encode WebPush.maxPlaintext).size ≤ WebPush.maxPlaintext)
 
   -- Grouping a round.
-  let dn (k : String) (digest : Bool) (due : Notify.Due) : Notify.DueNotice := { key := k, digest, due }
+  let dn (k : String) (digest : Bool) (due : Notify.Due) : Notify.DueNotice :=
+    { key := k, digest, due, urgent := match due with
+      | .decision d => d.asked.urgency == .urgent
+      | _ => false }
   let qs := (List.range 5).toArray.map fun i =>
     dn s!"decision:{i}" false (.decision (decisionAt s!"{i}" "ops" question now))
   let plan := pinned.plan z now (qs.extract 0 2)
@@ -916,6 +932,17 @@ def policy (s : Suite) : IO Unit := do
   s.eq "a burst: urgent alone, the rest as one"
     (plan.map (·.1.tag)) #["decision:u", "digest"]
   s.eq "the burst delivers them all" (plan[1]!.2.size) 5
+  let urgents := (List.range 4).toArray.map fun i =>
+    dn s!"decision:u{i}" false (.decision (decisionAt s!"u{i}" s!"agent{i}" urgentQuestion now))
+  let plan := pinned.plan z now urgents
+  s.eq "a burst of urgent ones: one urgent message"
+    (plan.map fun (m, ks) => (m.tag, m.title, m.urgent, m.requireInteraction, ks.size))
+    #[("urgent", "4 urgent decisions", true, true, 4)]
+  s.eq "three urgent ones: one each" (pinned.plan z now (urgents.extract 0 3)).size 3
+  let plan := pinned.plan z now #[{ dn "decision:u" false
+    (.decision (decisionAt "u" "ops" urgentQuestion now)) with urgent := false }]
+  s.eq "urgent, but not let be: an ordinary notification"
+    (plan.map fun (m, _) => (m.urgent, m.requireInteraction)) #[(false, false)]
   let plan := pinned.plan z now #[dn "remind:d" false (.document d false),
     dn "pin:d" false (.document d true)]
   s.eq "a document once, as its reminder" (plan.map fun (m, ks) => (m.silent, ks.size)) #[(false, 2)]
@@ -928,7 +955,8 @@ def policy (s : Suite) : IO Unit := do
     { modes := [(.question, .digest), (.approval, .immediate), (.document, .muted)]
       sources := #[{ source := "ops", topic := some .question, mode := .muted }]
       digestAt := #[8 * 60, 20 * 60 + 30], quiet := some (22 * 60, 6 * 60 + 15)
-      timeZone := "Europe/Berlin", pinToday := false, morning := 6 * 60 }
+      timeZone := "Europe/Berlin", pinToday := false, morning := 6 * 60
+      refuseUrgent := #["ops"] }
   s.check "settings, and back" ((Notify.Settings.ofJson custom.toJson).toOption == some custom)
   s.check "the defaults from nothing" ((Notify.Settings.ofJson (Json.mkObj [])).toOption == some {})
   let bad (k : String) (v : Json) := Notify.Settings.ofJson (Json.mkObj [(k, v)]) matches .error _
@@ -936,6 +964,7 @@ def policy (s : Suite) : IO Unit := do
   s.check "a mode is one of three" (bad "kinds" (Json.mkObj [("question", "loudly")]))
   s.check "no way out of the time zone database" (bad "time_zone" "../../etc/passwd" &&
     bad "time_zone" "/etc/localtime")
+  s.check "sources refused urgency are named" (bad "refuse_urgent" (toJson #[""]))
   s.check "lead times within 30 days" (bad "lead_minutes" (Json.mkObj [("ticket", (50000 : Nat))]))
   s.check "an urgency" ((Asked.ofJson (Json.mkObj [("kind", "question"), ("title", "x"),
     ("urgency", "urgent")])).toOption.map (·.urgency) == some .urgent)
@@ -981,6 +1010,24 @@ def notifierRounds (s : Suite) : IO Unit := do
     s.eq "tried again" (← round (hm 43 1) (delivered := false)) #[s!"decision:{v.id}"]
     s.eq "until an hour has passed" (← round (hm 44 1) (delivered := false)) #[s!"decision:{v.id}"]
     s.eq "then given up" (← round (hm 44 2)) #[]
+    -- An agent that asks urgently, again and again.
+    Db.setNotificationSettings conn { quiet := some (22 * 60, 7 * 60), pinToday := false }
+    let night := hm 47 0
+    let mut floods := #[]
+    let mut told := #[]
+    for i in [0:4] do
+      floods := floods.push (← askOk conn "flood" s!"f{i}" urgentQuestion (night + i * 60))
+      told := told ++ (← round (night + i * 60))
+    s.eq "three urgent within the hour" told (floods.extract 0 3 |>.map (s!"decision:{·.id}"))
+    let f4 ← askOk conn "flood" "f4" urgentQuestion (night + 3600 + 60)
+    s.eq "an hour on, urgent again" (← round (night + 3600 + 60)) #[s!"decision:{f4.id}"]
+    s.eq "the fourth waited for the morning" (← round (hm 55 0)) #[s!"decision:{floods[3]!.id}"]
+    Db.setNotificationSettings conn
+      { modes := [(.question, .digest)], digestAt := #[18 * 60], pinToday := false }
+    let _ ← askOk conn "ops" "q3" question (hm 58 0)
+    let _ ← askOk conn "ops" "q4" question (hm 58 0)
+    s.eq "two held for the digest" (← round (hm 58 0)) #[]
+    s.eq "come in it together" (← round (hm 66 0)) #["digest"]
 
 /-- The owner's notification API, short of the socket. -/
 def notificationApi (s : Suite) : IO Unit := do
