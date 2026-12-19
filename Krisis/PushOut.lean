@@ -23,8 +23,25 @@ structure Sender where
   caFile : Option String := none
   allowedHosts : Array String := WebPush.defaultHosts
 
+/-- Whether a file's mode, in octal as `stat -c %a` prints it, lets its group or others read
+    it. -/
+def readableByOthers (octal : String) : Bool :=
+  let digits := octal.trimAscii.toString
+  let mode := digits.foldl (fun n c => n * 8 + (c.toNat - '0'.toNat)) 0
+  !digits.isEmpty && digits.all (fun c => '0' ≤ c && c ≤ '7') && mode &&& 0o044 != 0
+
+/-- Warn if the key file is readable by more than the user krisis runs as. Lean reads no file
+    modes, so `stat` does; where it cannot, nothing is said. -/
+def warnIfExposed (path : String) : IO Unit := do
+  try
+    let out ← IO.Process.output { cmd := "stat", args := #["-L", "-c", "%a", "--", path] }
+    if out.exitCode == 0 && readableByOthers out.stdout then
+      log "push" s!"{path} is readable by its group or others: `chmod 600 {path}`"
+  catch _ => pure ()
+
 /-- The sender of a configuration: its key read from its file. -/
 def Sender.load (c : PushConfig) : IO Sender := do
+  warnIfExposed c.vapidKeyFile
   let key ← match WebPush.parsePrivateKey (← IO.FS.readFile c.vapidKeyFile) with
     | .ok k => pure k
     | .error e => throw (IO.userError s!"{c.vapidKeyFile}: {e}")
@@ -32,13 +49,17 @@ def Sender.load (c : PushConfig) : IO Sender := do
   return { key, publicKey := P256.encodePoint pub, subject := c.subject, proxy := c.proxy
            caFile := c.caFile, allowedHosts := c.allowedHosts.getD WebPush.defaultHosts }
 
-/-- Whether a device's endpoint is one krisis posts to: `https`, at an allowed host. -/
+/-- Whether a device's endpoint is one krisis posts to: `https`, at an allowed host, on the
+    default port. No braces or brackets, which no push service's endpoint has and which curl
+    would otherwise expand into many requests. -/
 def Sender.allows (s : Sender) (endpoint : String) : Bool :=
   endpoint.length ≤ 2000 &&
-  !endpoint.any (fun (c : Char) => c.toNat ≤ 0x20 || c.toNat == 0x7f) &&
-  match WebPush.hostOf endpoint with
-  | some host => s.allowedHosts.any (WebPush.hostMatches · host)
-  | none => false
+  !endpoint.any (fun (c : Char) => c.toNat ≤ 0x20 || c.toNat == 0x7f || "{}[]".contains c) &&
+  match WebPush.audienceOf endpoint, WebPush.hostOf endpoint with
+  | some aud, some host =>
+    let port := ((aud.drop 8).toString.splitOn ":").drop 1
+    (port == [] || port == ["443"]) && s.allowedHosts.any (WebPush.hostMatches · host)
+  | _, _ => false
 
 /-- What a push service made of a message. -/
 inductive Delivery where

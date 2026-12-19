@@ -733,6 +733,23 @@ def webPush (s : Suite) : IO Unit := do
     (WebPush.hostMatches · "web.push.apple.com"))
   s.check "not a lookalike" (!WebPush.defaultHosts.any (WebPush.hostMatches · "push.apple.com.evil.example"))
   s.check "nor a host of the same ending" (!WebPush.hostMatches "*.push.apple.com" "evilpush.apple.com")
+  s.check "hosts regardless of case" (WebPush.hostMatches "FCM.googleapis.com" "fcm.googleapis.com" &&
+    WebPush.hostMatches "*.Push.Apple.com" "WEB.push.apple.com")
+  let sender : PushOut.Sender := { key := 1, publicKey := .empty, subject := "mailto:a@b" }
+  s.check "an endpoint at a push service" (sender.allows "https://fcm.googleapis.com/fcm/send/a:b" &&
+    sender.allows "https://fcm.googleapis.com:443/fcm/send/a")
+  s.check "on no other port" (!sender.allows "https://fcm.googleapis.com:8443/fcm/send/a" &&
+    !sender.allows "https://fcm.googleapis.com:/fcm/send/a")
+  s.check "nothing curl would expand into many requests"
+    (!sender.allows "https://fcm.googleapis.com/fcm/send/{a,b}" &&
+     !sender.allows "https://fcm.googleapis.com/fcm/send/[1-100000]")
+  s.eq "only the host of a URL in the log"
+    (Curl.hostOf "https://fcm.googleapis.com/fcm/send/secret?x", Curl.hostOf "nothing")
+    ("fcm.googleapis.com", "nothing")
+  s.check "a key file for the owner alone" (!PushOut.readableByOthers "600\n" &&
+    !PushOut.readableByOthers "400" && !PushOut.readableByOthers "")
+  s.check "or not" (PushOut.readableByOthers "640" && PushOut.readableByOthers "604" &&
+    PushOut.readableByOthers "100644")
 
   -- Key files.
   let pem := "-----BEGIN EC PRIVATE KEY-----
@@ -747,6 +764,22 @@ XDVeklzrmX7Sv3YlxHR9WMwI9h5NsUjKBw==
       "0r92JcR0fVjMCPYeTbFIygc"))
   s.eq "a key in base64url" (WebPush.parsePrivateKey "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw\n"
     |>.toOption) (some asPrivate)
+  let pkcs8 := "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQ8mj+p5J2XZ/ei4T
+R4NPigmeA3EUZqp6uixeFmOrohOhRANCAAQmvMQckhoFoBwkBhjxYGI0dS+KGGOl
+4tg9aj1VXcn5NakHsZFIfxzK0tvNn02QZY7w6eQn0vA9Eap2CoLjPYVR
+-----END PRIVATE KEY-----
+"
+  s.eq "a key in PKCS #8" ((WebPush.parsePrivateKey pkcs8).toOption.bind P256.publicKey
+    |>.map (Encoding.base64url ∘ P256.encodePoint))
+    (some ("BCa8xBySGgWgHCQGGPFgYjR1L4oYY6Xi2D1qPVVdyfk1qQexkUh_HMrS282fTZBljvDp5CfS8D0RqnYKguM9hVE"))
+  let k1 := "-----BEGIN EC PRIVATE KEY-----
+MHQCAQEEIMWqWLkCwWz6OEBNjsJe76SDs93X6He0ftAFMHsn0TLkoAcGBSuBBAAK
+oUQDQgAEMKSpSNIuGraoyyccTwbcJb8U8HMSEgrt0WylVey7WzauLkvE+Cn4OGeD
+DnfuJCprXfPtcybILMlIaLTpt3Kqkg==
+-----END EC PRIVATE KEY-----
+"
+  s.check "not a key on another curve" (WebPush.parsePrivateKey k1 matches .error _)
   s.check "not a key" (WebPush.parsePrivateKey "abc" matches .error _)
   s.check "not zero" (WebPush.parsePrivateKey (Encoding.base64url (ByteArray.mk (Array.replicate 32 0)))
     matches .error _)

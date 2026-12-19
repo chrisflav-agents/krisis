@@ -324,15 +324,19 @@ tried again for an hour.
 **What the operator configures.**
 
 - A VAPID key: `krisis new-vapid-key` prints a private key — put it, and only it, in the file
-  `push.vapidKeyFile` names, readable by krisis alone — and its public key. A PEM EC key from
-  `openssl ecparam -name prime256v1 -genkey -noout` works too. Never commit it. Replacing it
+  `push.vapidKeyFile` names, readable by krisis alone (it warns at startup if the file's group
+  or others may read it) — and its public key. A PEM EC key from
+  `openssl ecparam -name prime256v1 -genkey -noout` works too, or one in PKCS #8; a key on any
+  other curve is refused. Never commit it. Replacing it
   orphans every subscription: each device subscribes again when the page is next opened there.
 - `push.subject`: a `mailto:` or `https:` URL the push services can reach the operator at.
 - Outbound HTTPS from the server to the push services, through `curl`, in `Krisis.PushOut`
   alone: `fcm.googleapis.com` (Chrome, Android), `updates.push.services.mozilla.com`
   (Firefox), `*.push.apple.com` (Safari), `*.notify.windows.com` (Edge). Those are the
-  `allowedHosts` by default, and endpoints at any other host are refused, so a subscription
-  cannot make krisis post elsewhere. Through a proxy: `push.proxy` (as curl's `--proxy`; without
+  `allowedHosts` by default (compared regardless of case), and endpoints at any other host, on
+  a port other than 443, or with `{}[]` in them are refused, so a subscription cannot make
+  krisis post elsewhere, nor many times (curl runs with `--globoff` besides). Logs name an
+  endpoint's host only: the rest of its URL addresses the device. Through a proxy: `push.proxy` (as curl's `--proxy`; without
   it curl still honours `https_proxy`), and `push.caFile` if the proxy intercepts TLS.
 - The tz database on the server (`/usr/share/zoneinfo`, or `TZDIR`), for the owner's time zone;
   without it only `UTC` can be chosen.

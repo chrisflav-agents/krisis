@@ -21,6 +21,13 @@ def configQuote (s : String) : String :=
     | c => c.toString
   "\"" ++ String.join (s.toList.map esc) ++ "\""
 
+/-- The host part of a URL, for a log: a push endpoint's path is the device's secret. -/
+def hostOf (url : String) : String :=
+  let rest := match url.splitOn "://" with
+    | [_, r] => r
+    | _ => url
+  (rest.takeWhile (fun c => c != '/' && c != '?' && c != '#')).toString
+
 /-- One request, redirects not followed. The caller checks that the URL is `https`. `proxy`
     and `caFile` are curl's `--proxy` and `--cacert`; without a proxy, curl still takes one from
     `https_proxy` in its environment. -/
@@ -47,7 +54,8 @@ def request (method url : String) (headers : List (String × String) := [])
 where
   run (config : String) : IO Response := do
     -- `-q` first: no `.curlrc` of the user it runs as may add `-k`, `-L` or a proxy.
-    let args := #["-q", "-sS", "--proto", "=https,http", "--proto-redir", "=https",
+    -- `--globoff`: `{a,b}` or `[1-9]` in a URL is the URL's, not a list of requests to make.
+    let args := #["-q", "-sS", "--globoff", "--proto", "=https,http", "--proto-redir", "=https",
       "--max-time", toString timeoutSeconds, "--max-filesize", "1048576",
       "-X", method, "-w", "\n%{http_code}", "--config", "-", url]
     let child ← IO.Process.spawn {
@@ -63,7 +71,8 @@ where
     let stderr ← IO.ofExcept stderrTask.get
     let exitCode ← child.wait
     if exitCode != 0 then
-      throw (IO.userError s!"curl {url}: exit {exitCode}: {stderr.trimAscii}")
+      let why := (stderr.replace url (hostOf url)).trimAscii
+      throw (IO.userError s!"curl {hostOf url}: exit {exitCode}: {why}")
     let lines := stdout.splitOn "\n"
     let status := (lines.getLast?.bind (·.trimAscii.toString.toNat?)).getD 0
     return { status, body := "\n".intercalate lines.dropLast }

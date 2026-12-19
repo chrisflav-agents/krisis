@@ -102,10 +102,13 @@ def hostOf (endpoint : String) : Option String := do
   let aud ← audienceOf endpoint
   some (((aud.drop 8).toString.splitOn ":").headD "").toLower
 
-/-- Whether a host is allowed by a pattern: the same host, or under the domain of `*.domain`. -/
+/-- Whether a host is allowed by a pattern: the same host, or under the domain of `*.domain`;
+    either way regardless of case. -/
 def hostMatches (pattern host : String) : Bool :=
+  let pattern := pattern.toLower
+  let host := host.toLower
   if pattern.startsWith "*." then host.endsWith (pattern.drop 1).toString
-  else host == pattern.toLower
+  else host == pattern
 
 /-- The push services of Chrome and Android, Firefox, Safari and Edge. -/
 def defaultHosts : Array String :=
@@ -126,9 +129,19 @@ def vapidAuthorization (key : Nat) (publicKey : ByteArray) (audience subject : S
     (exp : Int) : String :=
   s!"vapid t={vapidToken key audience subject exp}, k={Encoding.base64url publicKey}"
 
+/-- The DER of prime256v1's object identifier, 1.2.840.10045.3.1.7. -/
+def prime256v1Oid : ByteArray :=
+  ByteArray.mk (#[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07].map (·.toUInt8))
+
+/-- Whether `needle` occurs in `hay`. -/
+private def occurs (needle hay : ByteArray) : Bool :=
+  (List.range (hay.size + 1 - needle.size)).any fun i =>
+    (hay.extract i (i + needle.size)).data == needle.data
+
 /-- A VAPID private key from what a key file holds: the key itself, 32 bytes in base64url (as
     `krisis new-vapid-key` prints it), or an EC private key in PEM, as `openssl ecparam -name
-    prime256v1 -genkey` writes it (SEC 1, possibly within PKCS #8). -/
+    prime256v1 -genkey -noout` writes it (SEC 1, possibly within PKCS #8). A PEM key must name
+    its curve, and the curve must be prime256v1 (P-256). -/
 def parsePrivateKey (text : String) : Except String Nat := do
   let text := text.trimAscii.toString
   if text.startsWith "-----BEGIN" then
@@ -141,6 +154,13 @@ def parsePrivateKey (text : String) : Except String Nat := do
     let some i := (List.range der.size).find? fun i =>
         i + 37 ≤ der.size && (der.extract i (i + 5)).data == marker
       | throw "no P-256 private key in the PEM"
+    -- The curve: SEC 1's parameters after the key (`[0] OID`), or PKCS #8's algorithm before
+    -- it (`OID ecPublicKey, OID`).
+    let sec1 := ByteArray.mk #[0xa0, 0x0a] ++ prime256v1Oid
+    let pkcs8 := ByteArray.mk (#[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01].map
+      (·.toUInt8)) ++ prime256v1Oid
+    if !occurs sec1 der && !occurs pkcs8 der then
+      throw "the PEM key is not on prime256v1 (P-256)"
     let d := P256.ofBytes (der.extract (i + 5) (i + 37))
     if !P256.validPrivate d then throw "not a P-256 private key"
     return d
