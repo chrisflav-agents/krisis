@@ -61,6 +61,22 @@ looks. Telling it sooner is for later; polling first.
   box; an approval opens to its summary and a button to the page where it is decided. Below it,
   what is upcoming (§7), each with its buttons.
 - The page refreshes the list every 15 s while it is open.
+- **Back from an approval.** The page an approval is decided at need not be a dead end. The
+  link the page follows (the owner's `decide_link`, the asker's `link` shown in full beside it)
+  carries `return=<publicOrigin>/#decision-<id>`, percent-encoded, after the link's own query
+  and before its fragment; a link that already names a `return` keeps its own, and without a
+  `publicOrigin` the link is followed as the asker gave it. kleis's approval page
+  (`/.kleis/approve/<id>`) sends the owner there once it is decided, if kleis is configured for
+  krisis's origin. Opened at `#decision-<id>`, the page fetches that decision, marks it in the
+  list and says what became of it. The asker resolves an approval only once kleis has told it,
+  so an approval still open is shown as "waiting for confirmation" and looked at every 2 s for
+  a minute. Following the link is also remembered on the device for a quarter of an hour, so
+  that coming back without the return — another tab, the app brought to the front — shows the
+  same.
+- Installed as an app, the link opens in the app's own window rather than a browser tab, so the
+  return lands back in the app (on iOS the only way to keep it there); the manifest's
+  `launch_handler` (`navigate-existing`) lets Chrome bring a return opened elsewhere into the
+  app already running.
 - It installs as an app on a phone (a web app manifest and a service worker: Chrome on Android,
   Safari from iOS 16.4 by Add to Home Screen) and notifies the owner's devices (§9). Without a
   network it still shows what is upcoming, with the files, as the device last saw it; the list
@@ -136,8 +152,8 @@ The owner:
 
 | | |
 | --- | --- |
-| `GET /api/decisions` | what is waiting |
-| `GET /api/decisions/<id>` | one decision |
+| `GET /api/decisions` | what is waiting; an approval also has its `decide_link`, the link leading back here (§4) |
+| `GET /api/decisions/<id>` | one decision, whatever its state, with its `decide_link` |
 | `POST /api/decisions/<id>/answer` | `{"revision": n, "answer": "…"}`; 409 if the question changed |
 | `GET /api/upcoming` | the documents not yet past, soonest first |
 | `GET /api/upcoming/<id>/files/<name>` | a document's file |

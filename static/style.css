@@ -55,6 +55,12 @@ ol {
   border-top: 1px solid var(--line);
 }
 
+/* The approval the owner just came back from deciding. */
+.decision.returned {
+  box-shadow: inset 3px 0 0 var(--accent);
+  padding-left: 0.5rem;
+}
+
 summary {
   display: grid;
   grid-template-columns: auto 1fr;

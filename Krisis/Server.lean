@@ -346,11 +346,14 @@ def notificationRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
 def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   match r.method, r.segments with
   | _, "notifications" :: _ => notificationRoutes ctx r
-  | .get, ["decisions"] => ok (decisions (← ctx.dbM (Db.waiting · (← liftIO nowSeconds))))
+  | .get, ["decisions"] =>
+    let ds ← ctx.dbM (Db.waiting · (← liftIO nowSeconds))
+    ok (Json.mkObj [("decisions",
+      Json.arr (ds.map (·.toOwnerJson ctx.config.publicOrigin)))])
   | .get, ["decisions", id] =>
     let _ ← ctx.dbM (Db.expireDue · (← liftIO nowSeconds))
     let some d ← ctx.dbM (Db.get? · id) | fail (.notFound "no such decision")
-    ok d.toJson
+    ok (d.toOwnerJson ctx.config.publicOrigin)
   | .post, ["decisions", id, "answer"] => answer ctx id r
   | .get, ["upcoming"] =>
     let now ← liftIO nowSeconds
