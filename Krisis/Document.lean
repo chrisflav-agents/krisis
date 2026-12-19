@@ -221,7 +221,7 @@ def checkFile (type : String) (bytes : ByteArray) : Except String Unit := do
   let some (_, magic) := fileTypes.find? (·.1 == type)
     | throw s!"a file is one of {", ".intercalate (fileTypes.map (·.1))}"
   if bytes.size > maxFileBytes then throw s!"a file is at most {maxFileBytes} bytes"
-  if bytes.size < magic.size || bytes.extract 0 magic.size != magic then
+  if bytes.size < magic.size || (bytes.extract 0 magic.size).toList != magic.toList then
     throw s!"this is not a {type} file"
 
 /-! ## JSON -/
