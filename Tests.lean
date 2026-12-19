@@ -124,6 +124,43 @@ def documentValidation (s : Suite) : IO Unit := do
   s.check "file names" (validFileName "ticket.pdf" && !validFileName ".htaccess" &&
     !validFileName "a/b" && !validFileName "")
 
+def approvalReturn (s : Suite) : IO Unit := do
+  IO.println "the way back from an approval"
+  let o := "https://krisis.example.org"
+  let back := "return=https%3A%2F%2Fkrisis.example.org%2F%23decision-d1"
+  s.eq "no query" (returnLink "https://kleis.example/.kleis/approve/ab12" o "d1")
+    s!"https://kleis.example/.kleis/approve/ab12?{back}"
+  s.eq "after the link's own query"
+    (returnLink "https://kleis.example/.kleis/approve/ab12?lang=de&x=1" o "d1")
+    s!"https://kleis.example/.kleis/approve/ab12?lang=de&x=1&{back}"
+  s.eq "an empty query" (returnLink "https://kleis.example/a?" o "d1")
+    s!"https://kleis.example/a?{back}"
+  s.eq "a query ending in &" (returnLink "https://kleis.example/a?x=1&" o "d1")
+    s!"https://kleis.example/a?x=1&{back}"
+  s.eq "before the fragment" (returnLink "https://kleis.example/a?x=1#top" o "d1")
+    s!"https://kleis.example/a?x=1&{back}#top"
+  s.eq "a fragment and no query" (returnLink "https://kleis.example/a#top" o "d1")
+    s!"https://kleis.example/a?{back}#top"
+  s.eq "the id is encoded" (returnLink "https://kleis.example/a" o "a b&c")
+    "https://kleis.example/a?return=https%3A%2F%2Fkrisis.example.org%2F%23decision-a%20b%26c"
+  s.eq "a return already named stays"
+    (returnLink "https://kleis.example/a?return=https%3A%2F%2Fx.example" o "d1")
+    "https://kleis.example/a?return=https%3A%2F%2Fx.example"
+  s.eq "a name ending in return is not one"
+    (returnLink "https://kleis.example/a?noreturn=1" o "d1")
+    s!"https://kleis.example/a?noreturn=1&{back}"
+  let d : Decision := { id := "d1", source := "gate", externalId := "x", asked := approval
+                        status := .open, revision := 1, askedAt := 0, updatedAt := 0 }
+  s.eq "the owner's approval leads back"
+    ((d.toOwnerJson (some o)).getObjValAs? String "decide_link" |>.toOption)
+    (some s!"https://approvals.example.org/approve/00ff?{back}")
+  s.eq "without a public origin, the link as it is"
+    ((d.toOwnerJson none).getObjValAs? String "decide_link" |>.toOption)
+    (some "https://approvals.example.org/approve/00ff")
+  s.check "a question has none"
+    (({ d with asked := question }.toOwnerJson (some o)).getObjVal? "decide_link"
+      matches .ok .null)
+
 def askers (s : Suite) : IO Unit := do
   IO.println "askers"
   let agent : Asker := { name := "ops", tokenHash := "" }
@@ -1108,6 +1145,7 @@ def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   transitions s
   validation s
+  approvalReturn s
   askers s
   config s
   page s

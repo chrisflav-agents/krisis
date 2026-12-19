@@ -111,8 +111,14 @@ function render(decision) {
   if (decision.kind === "approval") {
     const a = li.querySelector(".link");
     if (/^https:\/\//.test(decision.link)) {
-      a.href = decision.link;
+      // The link as the asker gave it is what is shown; the one followed also leads back here.
+      const href = decision.decide_link || decision.link;
+      a.href = /^https:\/\//.test(href) ? href : decision.link;
       a.textContent = decision.link;
+      // Installed as an app, the page it is decided at opens in the app's own window, so the way
+      // back lands in the app and not in a browser beside it.
+      if (standalone()) a.removeAttribute("target");
+      a.addEventListener("click", () => awaitReturn(decision.id));
     }
     li.querySelector(".approval").hidden = false;
     return li;
@@ -398,7 +404,11 @@ function route() {
   } else if ($("ticket").open) {
     $("ticket").close();
   }
-  if (hash.startsWith("decision=")) {
+  if (hash.startsWith("decision-")) {
+    const id = hash.slice("decision-".length);
+    history.replaceState(null, "", location.pathname);
+    returned(id);
+  } else if (hash.startsWith("decision=")) {
     const details = [...document.querySelectorAll("#list details")]
       .find((d) => d.dataset.id === hash.slice("decision=".length));
     if (details) {
@@ -406,6 +416,78 @@ function route() {
       details.scrollIntoView({ block: "start" });
     }
   }
+}
+
+// Back from deciding an approval at its link (`#decision-<id>`). The asker reports it decided
+// once the page it was decided at has told it, which may take a moment: until then it is shown
+// as waiting for confirmation, and looked at again every few seconds for a while.
+const returnKey = "krisis-returning";
+const pollEvery = 2000;
+const pollFor = 60000;
+let returning = null;
+
+const statusWords = {
+  open: "waiting for confirmation",
+  resolved: "decided",
+  withdrawn: "withdrawn",
+  expired: "expired",
+  answered: "answered",
+};
+
+// Opening the link is remembered for a while, so that coming back to this page some other way
+// -- the tab it was opened from, the app brought to the front -- shows it all the same.
+function awaitReturn(id) {
+  try {
+    localStorage.setItem(returnKey, JSON.stringify({ id, at: Date.now() }));
+  } catch (e) {
+    // Without storage the return link still does it.
+  }
+}
+
+function pendingReturn() {
+  try {
+    const r = JSON.parse(localStorage.getItem(returnKey));
+    if (r && typeof r.id === "string" && Date.now() - r.at < 15 * 60000) return r.id;
+  } catch (e) {
+    // Nothing usable kept.
+  }
+  localStorage.removeItem(returnKey);
+  return null;
+}
+
+function showReturned(decision, still, first) {
+  const p = $("returned");
+  const state = statusWords[decision.status] || decision.status;
+  p.textContent = decision.title + ": " + state + (still ? "…" : ".");
+  p.hidden = false;
+  for (const li of document.querySelectorAll("#list .returned")) li.classList.remove("returned");
+  const details = [...document.querySelectorAll("#list details")]
+    .find((d) => d.dataset.id === decision.id);
+  if (details) details.closest("li").classList.add("returned");
+  if (first) (details || p).scrollIntoView({ block: details ? "center" : "nearest" });
+}
+
+async function returned(id) {
+  if (returning === id) return;
+  returning = id;
+  localStorage.removeItem(returnKey);
+  const until = Date.now() + pollFor;
+  try {
+    for (let first = true; ; first = false) {
+      const decision = await api("GET", "decisions/" + encodeURIComponent(id));
+      const still = decision.status === "open" && Date.now() < until;
+      if (decision.status !== "open") await refresh();
+      showReturned(decision, still, first);
+      if (!still) break;
+      await new Promise((resolve) => setTimeout(resolve, pollEvery));
+      if (returning !== id) return;
+    }
+  } catch (e) {
+    // Signed out meanwhile: shown once signed in again.
+    if (e.message === "sign in again") awaitReturn(id);
+    else showError(e);
+  }
+  if (returning === id) returning = null;
 }
 
 // A document as a ticket: what it is, its images large -- a barcode is scanned off the screen --
@@ -779,6 +861,13 @@ $("signout").addEventListener("click", async () => {
 // Kept current while shown, except while a decision is open: rebuilding the list would throw
 // away an answer being written. Server-sent events replace this later.
 function refreshIfIdle() {
+  if (!document.hidden) {
+    const id = pendingReturn();
+    if (id) {
+      returned(id);
+      return;
+    }
+  }
   if (!document.hidden && !document.querySelector("details[open]") && $("settings").hidden &&
       !$("ticket").open) {
     refresh();
