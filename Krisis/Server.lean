@@ -11,7 +11,7 @@ import Krisis.Oidc
 Two kinds of principal:
 
 - **the owner**, signed in through the identity provider (a session cookie) or by bearer token:
-  reads what is waiting and answers questions;
+  reads what is waiting and answers questions, and reads what is upcoming;
 - **an asker**, by name and bearer token: asks, reads and withdraws its own decisions, reports
   them resolved, and reports the set it still has open; pushes, updates and withdraws the
   documents the owner will need, and their files. Every asker route names an `external_id`, and
@@ -273,7 +273,8 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     ok (Json.mkObj [("upcoming", Json.arr (ds.map (·.toJson now)))])
   | .get, ["upcoming", id, "files", name] =>
     let some f ← ctx.dbM (Db.fileOf? · id name) | fail (.notFound "no such file")
-    pure { file := some f }
+    -- The name is letters, digits and `. _ -` (`validFileName`): nothing to quote.
+    pure { file := some f, headers := [("Content-Disposition", s!"inline; filename=\"{name}\"")] }
   | _, _ => fail (.notFound "no such endpoint")
 
 /-- Who may reach what: the owner the list, an asker its own decisions. -/
@@ -312,9 +313,8 @@ def headerValue (r : Request Body.Stream) (name : String) : Option String :=
     can; it runs nothing of krisis's. -/
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
   if let some (type, bytes) := r.file then
-    (Response.withStatus r.status
+    (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status)
       |>.header! "Content-Type" type
-      |>.header! "Content-Disposition" "inline"
       |>.header! "Cache-Control" "private, no-store"
       |>.header! "X-Content-Type-Options" "nosniff"
       |>.header! "X-Frame-Options" "DENY"

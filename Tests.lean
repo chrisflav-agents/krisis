@@ -497,6 +497,7 @@ def documentApi (s : Suite) : IO Unit := do
     let r ← call owner .get s!"upcoming/{id}/files/ticket.pdf"
     s.eq "and opens the PDF" (statusOf r, r.file.map (·.1), r.file.map (·.2.toList))
       (200, some "application/pdf", some pdf.toList)
+    s.eq "by its name" r.headers [("Content-Disposition", "inline; filename=\"ticket.pdf\"")]
     s.eq "no other file" (statusOf (← call owner .get s!"upcoming/{id}/files/other.pdf")) 404
 
     -- Agents do not see or touch each other's.
