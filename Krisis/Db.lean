@@ -1,11 +1,12 @@
 import SQLite
-import Krisis.Model
+import Krisis.Document
 import Krisis.Util
 
 /-!
 # Storage
 
-One table, `decision`, unique on `(source, external_id)`. Every change of status is a
+Decisions in `decision`, documents in `document` with their files in `document_file`; both
+unique on `(source, external_id)`. For decisions: Every change of status is a
 compare-and-set on the status (and, for an answer, the revision) it was decided from, so two
 writers racing — an asker withdrawing while the owner answers — cannot both win: the loser
 finds the row moved and gets a conflict.
@@ -38,6 +39,38 @@ def schemaSql : String := "
     UNIQUE (source, external_id)
   );
   CREATE INDEX IF NOT EXISTS decision_waiting ON decision (status, due, asked_at);
+  CREATE TABLE IF NOT EXISTS document (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL,
+    place TEXT NOT NULL,
+    origin TEXT,
+    -- A JSON array of links.
+    links TEXT NOT NULL,
+    starts INTEGER NOT NULL,
+    ends INTEGER,
+    -- When it is off the list: `ends`, or `starts` and a grace period.
+    hide_at INTEGER NOT NULL,
+    -- A JSON array of seconds before `starts`.
+    remind TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    pushed_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (source, external_id)
+  );
+  CREATE INDEX IF NOT EXISTS document_upcoming ON document (status, hide_at, starts);
+  CREATE TABLE IF NOT EXISTS document_file (
+    document TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (document, name)
+  );
   -- The owner's sessions, by the SHA-256 of the cookie's token.
   CREATE TABLE IF NOT EXISTS session (
     hash TEXT PRIMARY KEY,
@@ -46,7 +79,7 @@ def schemaSql : String := "
   );
 "
 
-def schemaVersion : Nat := 1
+def schemaVersion : Nat := 2
 
 def connect (path : System.FilePath) : IO Conn := do
   let db ← SQLite.openWith path .readWriteCreate (busyTimeoutMs := 10000)
@@ -222,6 +255,180 @@ def reconcile (db : Conn) (source : String) (stillOpen : Array String) (now : In
     db exec!"UPDATE decision SET status = 'resolved', updated_at = {i64 now}
       WHERE id = {id} AND status = 'open'"
   pure (gone.map (·.1))
+
+/-! ## Documents
+
+What an agent pushes and the owner will need soon. Withdrawn is final, as closed is for a
+decision: a push that arrives after the withdrawal, late or repeated, does not bring it back.
+A withdrawn document's files are deleted at once, and a past one's a while after it is off the
+list; the row stays, so the agent can still learn what became of it. -/
+
+private structure DocRow where
+  id : String
+  source : String
+  externalId : String
+  kind : String
+  title : String
+  note : String
+  place : String
+  origin : Option String
+  links : String
+  starts : Int64
+  ends : Option Int64
+  remind : String
+  revision : Int64
+  status : String
+  pushedAt : Int64
+  updatedAt : Int64
+deriving SQLite.Row, Inhabited
+
+private def filesOf (db : Conn) (id : String) : IO (Array DocFile) := do
+  let rows ← (← db query!"SELECT name, type, size FROM document_file WHERE document = {id}
+    ORDER BY name" as (String × String × Int64)).toArray
+  pure (rows.map fun (name, type, size) => { name, type, size := size.toInt.toNat })
+
+private def DocRow.toDocument (db : Conn) (r : DocRow) : IO Document := do
+  let some kind := DocKind.ofName? r.kind | throw (IO.userError s!"{r.id}: unknown kind {r.kind}")
+  let some status := DocStatus.ofName? r.status
+    | throw (IO.userError s!"{r.id}: unknown status {r.status}")
+  let links ← IO.ofExcept (Json.parse r.links >>= fromJson? (α := Array Json) >>=
+    (·.mapM DocLink.ofJson))
+  let remind ← IO.ofExcept (Json.parse r.remind >>= fromJson? (α := Array Nat))
+  return {
+    id := r.id, source := r.source, externalId := r.externalId
+    pushed := { kind, title := r.title, note := r.note, place := r.place, origin := r.origin
+                links, starts := r.starts.toInt, ends := r.ends.map (·.toInt), remind }
+    files := ← filesOf db r.id
+    revision := r.revision.toInt.toNat, status
+    pushedAt := r.pushedAt.toInt, updatedAt := r.updatedAt.toInt }
+
+def getDoc? (db : Conn) (id : String) : IO (Option Document) := do
+  let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
+    starts, ends, remind, revision, status, pushed_at, updated_at FROM document WHERE id = {id}"
+    as DocRow).toArray
+  rows[0]?.mapM (DocRow.toDocument db)
+
+def findDoc? (db : Conn) (source externalId : String) : IO (Option Document) := do
+  let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
+    starts, ends, remind, revision, status, pushed_at, updated_at FROM document
+    WHERE source = {source} AND external_id = {externalId}" as DocRow).toArray
+  rows[0]?.mapM (DocRow.toDocument db)
+
+/-- The most documents one agent may have on the list at once. -/
+def maxShownPerSource : Nat := 50
+
+/-- How long a past document's files are kept after it is off the list. -/
+def keepFilesSeconds : Int := 30 * 86400
+
+/-- What pushing came to. -/
+inductive Pushing where
+  | ok (d : Document)
+  /-- It was withdrawn; nothing changed. -/
+  | withdrawn (d : Document)
+  /-- The agent has `maxShownPerSource` documents on the list already. -/
+  | full
+
+/-- Push, or push again. A new `(source, externalId)` is a new document; an active one takes
+    what it is pushed now — a changed ticket, a moved meeting — its revision bumped if anything
+    changed; a withdrawn one stays withdrawn. -/
+def push (db : Conn) (source externalId : String) (p : Pushed) (now : Int) : IO Pushing :=
+  withTransaction db do
+    let links := (Json.arr (p.links.map DocLink.toJson)).compress
+    let remind := (toJson p.remind).compress
+    match ← findDoc? db source externalId with
+    | none =>
+      let n ← (← db query!"SELECT count(*) FROM document
+        WHERE source = {source} AND status = 'active' AND hide_at > {i64 now}" as Int64).toArray
+      if n[0]!.toInt ≥ maxShownPerSource then return .full
+      let id ← randomId
+      db exec!"INSERT INTO document (id, source, external_id, kind, title, note, place, origin,
+          links, starts, ends, hide_at, remind, revision, status, pushed_at, updated_at)
+        VALUES ({id}, {source}, {externalId}, {p.kind.name}, {p.title}, {p.note}, {p.place},
+          {p.origin}, {links}, {i64 p.starts}, {p.ends.map i64}, {i64 p.hideAt}, {remind}, 1,
+          'active', {i64 now}, {i64 now})"
+      pure (.ok { id, source, externalId, pushed := p, revision := 1, status := .active
+                  pushedAt := now, updatedAt := now })
+    | some d =>
+      if d.status == .withdrawn then return .withdrawn d
+      if d.pushed == p then return .ok d
+      let revision := d.revision + 1
+      db exec!"UPDATE document SET kind = {p.kind.name}, title = {p.title}, note = {p.note},
+          place = {p.place}, origin = {p.origin}, links = {links}, starts = {i64 p.starts},
+          ends = {p.ends.map i64}, hide_at = {i64 p.hideAt}, remind = {remind},
+          revision = {i64 revision}, updated_at = {i64 now}
+        WHERE id = {d.id} AND status = 'active'"
+      pure (.ok { d with pushed := p, revision, updatedAt := now })
+
+/-- What a change to a document came to. -/
+inductive DocOutcome where
+  | ok (d : Document)
+  | notFound
+  /-- It is withdrawn, or has too many files already. -/
+  | conflict (d : Document) (why : String)
+
+private def touch (db : Conn) (id : String) (now : Int) : IO Unit :=
+  db exec!"UPDATE document SET revision = revision + 1, updated_at = {i64 now} WHERE id = {id}"
+
+/-- Take a document back, for good; its files go with it. -/
+def withdrawDoc (db : Conn) (source externalId : String) (now : Int) : IO DocOutcome :=
+  withTransaction db do
+    let some d ← findDoc? db source externalId | return .notFound
+    if d.status == .withdrawn then return .conflict d "it is withdrawn already"
+    db exec!"DELETE FROM document_file WHERE document = {d.id}"
+    db exec!"UPDATE document SET status = 'withdrawn', updated_at = {i64 now} WHERE id = {d.id}"
+    return .ok { d with status := .withdrawn, files := #[], updatedAt := now }
+
+/-- Add a file to a document, or replace the one of that name. The type and bytes are checked
+    by the caller (`checkFile`). -/
+def putFile (db : Conn) (source externalId name type : String) (bytes : ByteArray) (now : Int) :
+    IO DocOutcome := withTransaction db do
+  let some d ← findDoc? db source externalId | return .notFound
+  if d.status == .withdrawn then return .conflict d "it is withdrawn"
+  if !d.files.any (·.name == name) && d.files.size ≥ maxFiles then
+    return .conflict d s!"a document has at most {maxFiles} files"
+  db exec!"INSERT INTO document_file (document, name, type, size, data)
+    VALUES ({d.id}, {name}, {type}, {Int64.ofNat bytes.size}, {bytes})
+    ON CONFLICT (document, name) DO UPDATE SET type = excluded.type, size = excluded.size,
+      data = excluded.data"
+  touch db d.id now
+  return .ok (← getDoc? db d.id).get!
+
+def deleteFile (db : Conn) (source externalId name : String) (now : Int) : IO DocOutcome :=
+  withTransaction db do
+    let some d ← findDoc? db source externalId | return .notFound
+    if !d.files.any (·.name == name) then return .notFound
+    db exec!"DELETE FROM document_file WHERE document = {d.id} AND name = {name}"
+    touch db d.id now
+    return .ok (← getDoc? db d.id).get!
+
+/-- Delete the files of documents that have been off the list for `keepFilesSeconds`. -/
+def purgeFiles (db : Conn) (now : Int) : IO Unit :=
+  db exec!"DELETE FROM document_file WHERE document IN (SELECT id FROM document
+    WHERE hide_at <= {i64 (now - keepFilesSeconds)})"
+
+/-- What the owner will need: active documents not yet past, soonest first. -/
+def upcoming (db : Conn) (now : Int) : IO (Array Document) := do
+  purgeFiles db now
+  let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
+    starts, ends, remind, revision, status, pushed_at, updated_at FROM document
+    WHERE status = 'active' AND hide_at > {i64 now} ORDER BY starts, pushed_at" as DocRow).toArray
+  rows.mapM (DocRow.toDocument db)
+
+/-- An agent's own documents, newest first, past and withdrawn ones included. -/
+def docsOfSource (db : Conn) (source : String) (limit : Nat := 200) : IO (Array Document) := do
+  let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
+    starts, ends, remind, revision, status, pushed_at, updated_at FROM document
+    WHERE source = {source} ORDER BY pushed_at DESC, rowid DESC LIMIT {Int64.ofNat limit}"
+    as DocRow).toArray
+  rows.mapM (DocRow.toDocument db)
+
+/-- A file of an active document, for the owner: its type and bytes. -/
+def fileOf? (db : Conn) (id name : String) : IO (Option (String × ByteArray)) := do
+  let rows ← (← db query!"SELECT f.type, f.data FROM document_file f
+    JOIN document d ON d.id = f.document
+    WHERE f.document = {id} AND f.name = {name} AND d.status = 'active'"
+    as (String × ByteArray)).toArray
+  pure rows[0]?
 
 /-! ## Sessions -/
 

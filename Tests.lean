@@ -77,6 +77,51 @@ def validation (s : Suite) : IO Unit := do
   s.check "a changed due is the same content" (question.sameContent { question with due := some 5 })
   s.check "a changed title is not" (!question.sameContent { question with title := "other" })
 
+def ticket : Pushed :=
+  { kind := .ticket, title := "ICE 597 Bonn → München", starts := 10000
+    note := "Coach 7, seat 45", place := "Bonn Hbf, platform 3"
+    links := #[{ kind := .wallet, url := "https://pay.google.com/gp/v/save/eyJhbGciOi" }] }
+
+def documentValidation (s : Suite) : IO Unit := do
+  IO.println "documents"
+  s.check "a ticket" (ticket.validate matches .ok _)
+  let join : DocLink :=
+    { kind := .meeting, url := "https://teams.microsoft.com/l/meetup-join/x", passcode := some "a1b2" }
+  s.check "a meeting with a passcode"
+    ({ ticket with kind := .meeting, links := #[join] }.validate matches .ok _)
+  let link (l : DocLink) := { ticket with links := #[l] }.validate
+  s.check "a passcode is a meeting's" (link
+    { kind := .wallet, url := "https://pay.google.com/x", passcode := some "1" } matches .error _)
+  s.check "links are https"
+    (link { kind := .pdf, url := "http://example.org/t.pdf" } matches .error _)
+  s.check "no javascript: wallet"
+    (link { kind := .wallet, url := "javascript:alert(1)" } matches .error _)
+  s.check "a title is one line" ({ ticket with title := "a\nb" }.validate matches .error _)
+  s.check "a label is plain"
+    (link { kind := .web, url := "https://a.example/", label := some "evil‮fdp" } matches .error _)
+  s.check "it ends after it starts" ({ ticket with ends := some 9999 }.validate matches .error _)
+  s.check "not for half a year" ({ ticket with ends := some (10000 + 180 * 86400) }.validate
+    matches .error _)
+  s.check "no negative start" ({ ticket with starts := -5 }.validate matches .error _)
+  s.check "reminders" ({ ticket with remind := #[3600, 86400] }.validate matches .ok _)
+  s.check "not a year ahead" ({ ticket with remind := #[365 * 86400] }.validate matches .error _)
+  s.eq "hidden at its end" ({ ticket with ends := some 20000 }.hideAt) (20000 : Int)
+  s.eq "or six hours after it starts" ticket.hideAt (10000 + 6 * 3600)
+  s.check "a kind" (Pushed.ofJson (Json.mkObj [("kind", "parking"), ("title", "x"),
+    ("starts", (1 : Int))]) matches .error _)
+  s.check "a start" (Pushed.ofJson (Json.mkObj [("kind", "ticket"), ("title", "x")])
+    matches .error _)
+  let pdf := "%PDF-1.7\n".toUTF8
+  s.check "a PDF" (checkFile "application/pdf" pdf matches .ok _)
+  s.check "HTML is not a PDF" (checkFile "application/pdf" "<html><script>".toUTF8
+    matches .error _)
+  s.check "no HTML at all" (checkFile "text/html" "<html>".toUTF8 matches .error _)
+  s.check "a pass is a ZIP" (checkFile "application/vnd.apple.pkpass"
+    (ByteArray.mk #[0x50, 0x4b, 0x03, 0x04, 0]) matches .ok _)
+  s.eq "a media type" (mediaType "Application/PDF; name=x") "application/pdf"
+  s.check "file names" (validFileName "ticket.pdf" && !validFileName ".htaccess" &&
+    !validFileName "a/b" && !validFileName "")
+
 def askers (s : Suite) : IO Unit := do
   IO.println "askers"
   let agent : Asker := { name := "ops", tokenHash := "" }
@@ -321,6 +366,181 @@ def store (s : Suite) : IO Unit := do
     for suffix in ["", "-shm", "-wal"] do
       try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()
 
+/-- Push, and expect it to be taken. -/
+def pushOk (db : Db.Conn) (source ext : String) (p : Pushed) (now : Int) : IO Document := do
+  match ← Db.push db source ext p now with
+  | .ok d => pure d
+  | .withdrawn _ => throw (IO.userError s!"{ext}: withdrawn")
+  | .full => throw (IO.userError s!"{ext}: full")
+
+/-- A fresh database for `act`, removed afterwards. -/
+def withTempDb (act : Db.Conn → IO Unit) : IO Unit := do
+  let dir := ((← IO.getEnv "TMPDIR").filter (!·.isEmpty)).getD "/tmp"
+  let path : System.FilePath := dir / s!"krisis-test-{← randomId}.db"
+  let db ← Db.connect path
+  try act db
+  finally
+    for suffix in ["", "-shm", "-wal"] do
+      try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()
+
+def documentStore (s : Suite) : IO Unit := do
+  IO.println "documents, stored"
+  withTempDb fun db => do
+    let t ← pushOk db "travel" "t1" { ticket with starts := 1000 } 100
+    let up (now : Int) := do return (← Db.upcoming db now).map (·.id)
+    s.check "upcoming before it starts" ((← up 500).contains t.id)
+    s.check "and while it is on" ((← up (1000 + graceSeconds - 1)).contains t.id)
+    s.check "not after the grace period" (!(← up (1000 + graceSeconds)).contains t.id)
+    let m ← pushOk db "travel" "m1"
+      { ticket with kind := .meeting, starts := 2000, ends := some 900000 } 100
+    s.check "with an end, until it" ((← up 899999).contains m.id && !(← up 900000).contains m.id)
+    let later ← pushOk db "travel" "later" { ticket with starts := 800 } 100
+    s.eq "soonest first" ((← up 500).toList.take 3) [later.id, t.id, m.id]
+    let moved ← pushOk db "travel" "t1" { ticket with starts := 50000 } 30000
+    s.eq "a changed ticket: the same document, the next revision" (moved.id, moved.revision)
+      (t.id, 2)
+    s.check "on the list again at its new time" ((← up 30000).contains t.id)
+    let same ← pushOk db "travel" "t1" { ticket with starts := 50000 } 30001
+    s.eq "pushed again unchanged: the same revision" same.revision 2
+    let other ← pushOk db "mail" "t1" ticket 100
+    s.check "another agent's t1 is another document" (other.id != t.id)
+    s.eq "an agent lists its own" ((← Db.docsOfSource db "mail").map (·.id)) #[other.id]
+    let pdf := "%PDF-1.7\n".toUTF8
+    match ← Db.putFile db "travel" "t1" "ticket.pdf" "application/pdf" pdf 30002 with
+    | .ok d => s.eq "a file" (d.files.map (·.name), d.revision) (#["ticket.pdf"], 3)
+    | _ => s.check "a file" false
+    s.check "the owner opens it"
+      ((← Db.fileOf? db t.id "ticket.pdf").map (·.2.toList) == some pdf.toList)
+    s.check "another agent cannot add to it"
+      ((← Db.putFile db "mail" "m1" "x.pdf" "application/pdf" pdf 30002) matches .notFound)
+    for i in [0:maxFiles - 1] do
+      let _ ← Db.putFile db "travel" "t1" s!"p{i}.pdf" "application/pdf" pdf 30003
+    s.check s!"at most {maxFiles} files"
+      ((← Db.putFile db "travel" "t1" "one-more.pdf" "application/pdf" pdf 30004)
+        matches .conflict _ _)
+    s.check "replacing one is fine"
+      ((← Db.putFile db "travel" "t1" "p0.pdf" "application/pdf" pdf 30004) matches .ok _)
+    match ← Db.withdrawDoc db "travel" "t1" 30005 with
+    | .ok d => s.eq "withdrawn, its files gone" (d.status, d.files.size) (.withdrawn, 0)
+    | _ => s.check "withdrawn, its files gone" false
+    s.check "off the list" (!(← up 30006).contains t.id)
+    s.check "its file too" (← Db.fileOf? db t.id "ticket.pdf").isNone
+    s.check "pushing it again does not bring it back"
+      ((← Db.push db "travel" "t1" ticket 30007) matches .withdrawn _)
+    s.check "nor does withdrawing it twice"
+      ((← Db.withdrawDoc db "travel" "t1" 30007) matches .conflict _ _)
+    -- The files of a past document go a while after it is off the list.
+    let past ← pushOk db "travel" "past" { ticket with starts := 1000 } 100
+    let _ ← Db.putFile db "travel" "past" "a.pdf" "application/pdf" pdf 100
+    let _ ← Db.upcoming db (past.pushed.hideAt + Db.keepFilesSeconds - 1)
+    s.check "kept for a while" (← Db.fileOf? db past.id "a.pdf").isSome
+    let _ ← Db.upcoming db (past.pushed.hideAt + Db.keepFilesSeconds)
+    s.check "then gone" (← Db.fileOf? db past.id "a.pdf").isNone
+    let mut full := false
+    for i in [0:Db.maxShownPerSource + 1] do
+      if let .full ← Db.push db "flood" s!"f{i}" ticket 100 then full := true
+    s.check s!"at most {Db.maxShownPerSource} on the list per agent" full
+
+instance : Repr Json := ⟨fun j _ => j.compress⟩
+
+def statusOf (r : Server.ApiResponse) : Nat := r.status.toCode.toNat
+
+/-- The document API end to end, short of the socket: routing, who may do what, the JSON. -/
+def documentApi (s : Suite) : IO Unit := do
+  IO.println "documents, by the API"
+  withTempDb fun conn => do
+    let config : Config :=
+      { ownerTokenHash := some (Crypto.sha256Hex "owner")
+        askers := #[{ name := "travel", tokenHash := Crypto.sha256Hex "t" },
+                    { name := "mail", tokenHash := Crypto.sha256Hex "m" }] }
+    let ctx : Server.AppContext := { config, db := ← Std.Mutex.new conn
+                                     endpoints := ← Std.Mutex.new none }
+    let travel := Server.Principal.asker config.askers[0]!
+    let mail := Server.Principal.asker config.askers[1]!
+    let owner := Server.Principal.owner false
+    let call (p : Server.Principal) (method : Std.Http.Method) (path : String)
+        (body : String := "") (bytes : ByteArray := .empty) (type : String := "") :=
+      Server.runApi ctx p { method, segments := (path.splitOn "/").filter (!·.isEmpty), body
+                            bytes, header := fun k => if k == "content-type" then some type else none }
+    let json (r : Server.ApiResponse) (k : String) : Json := (r.body.getObjVal? k).toOption.getD .null
+    let now ← nowSeconds
+    let body := (Json.mkObj [("kind", "ticket"), ("title", "ICE 597 Bonn → München"),
+      ("starts", toJson (now + 3600)), ("ends", toJson (now + 7 * 3600)), ("note", "Coach 7, seat 45"),
+      ("origin", "mail:<abc@db.de>"), ("remind", toJson #[3600]),
+      ("links", Json.arr #[Json.mkObj [("kind", "wallet"),
+        ("url", "https://pay.google.com/gp/v/save/eyJhbGciOi")]])]).compress
+    let r ← call travel .put "documents/trip-1" body
+    s.eq "pushed" (statusOf r, json r "revision", json r "shown") (200, (1 : Nat), true)
+    let id := (json r "id").getStr?.toOption.getD ""
+    let pdf := "%PDF-1.7\n% a ticket\n".toUTF8
+    let r ← call travel .put "documents/trip-1/files/ticket.pdf" (bytes := pdf)
+      (type := "application/pdf")
+    s.eq "its PDF" (statusOf r, (json r "files").getArrVal? 0 |>.toOption |>.map
+      (·.getObjValD "url")) (200, some (Json.str s!"/api/upcoming/{id}/files/ticket.pdf"))
+    let r ← call travel .put "documents/trip-1/files/page.pdf" (bytes := "<html>".toUTF8)
+      (type := "application/pdf")
+    s.eq "not a PDF" (statusOf r) 400
+    let r ← call travel .put "documents/trip-1/files/page.html" (bytes := "<html>".toUTF8)
+      (type := "text/html")
+    s.eq "nor HTML" (statusOf r) 400
+    let r ← call travel .put "documents/trip-1/files/..pdf" (bytes := pdf)
+      (type := "application/pdf")
+    s.eq "nor a dotted name" (statusOf r) 400
+    let r ← call travel .put "documents/trip-2" "{\"kind\": \"ticket\", \"title\": \"x\"}"
+    s.eq "a start is needed" (statusOf r) 400
+
+    let r ← call owner .get "upcoming"
+    let up := (json r "upcoming").getArr?.toOption.getD #[]
+    s.eq "the owner sees it" (statusOf r, up.map (·.getObjValD "id")) (200, #[Json.str id])
+    s.eq "with its wallet link" ((up[0]!.getObjValD "links").getArrVal? 0 |>.toOption |>.map
+      (·.getObjValD "url")) (some (Json.str "https://pay.google.com/gp/v/save/eyJhbGciOi"))
+    let r ← call owner .get s!"upcoming/{id}/files/ticket.pdf"
+    s.eq "and opens the PDF" (statusOf r, r.file.map (·.1), r.file.map (·.2.toList))
+      (200, some "application/pdf", some pdf.toList)
+    s.eq "no other file" (statusOf (← call owner .get s!"upcoming/{id}/files/other.pdf")) 404
+
+    -- Agents do not see or touch each other's.
+    s.eq "another agent cannot read it" (statusOf (← call mail .get "documents/trip-1")) 404
+    s.eq "nor withdraw it" (statusOf (← call mail .delete "documents/trip-1")) 404
+    s.eq "nor add a file" (statusOf (← call mail .put "documents/trip-1/files/x.pdf"
+      (bytes := pdf) (type := "application/pdf"))) 404
+    s.eq "nor remove one" (statusOf (← call mail .delete "documents/trip-1/files/ticket.pdf")) 404
+    let r ← call mail .get "documents"
+    s.eq "nor list it" (statusOf r, json r "documents") (200, Json.arr #[])
+    let r ← call mail .put "documents/trip-1" body
+    s.check "its own trip-1 is another document" (statusOf r == 200 && json r "id" != Json.str id)
+    s.eq "an agent does not read what is upcoming" (statusOf (← call travel .get "upcoming")) 403
+    s.eq "nor a file" (statusOf (← call travel .get s!"upcoming/{id}/files/ticket.pdf")) 403
+    s.eq "the owner does not push" (statusOf (← call owner .put "documents/x" body)) 403
+
+    -- Updated, listed, withdrawn.
+    let changed := body.replace "seat 45" "seat 61"
+    let r ← call travel .put "documents/trip-1" changed
+    s.eq "updated: the same, the next revision" (json r "id", json r "revision", json r "note")
+      (Json.str id, (3 : Nat), Json.str "Coach 7, seat 61")
+    let r ← call travel .get "documents"
+    s.eq "listed" ((json r "documents").getArr?.toOption.map (·.map (·.getObjValD "id")))
+      (some #[Json.str id])
+    let r ← call travel .delete "documents/trip-1"
+    s.eq "withdrawn" (statusOf r, json r "status", json r "shown")
+      (200, Json.str "withdrawn", Json.bool false)
+    let r ← call owner .get "upcoming"
+    s.check "gone from the owner's list" (!((json r "upcoming").getArr?.toOption.getD #[]).any
+      (·.getObjValD "id" == Json.str id))
+    s.eq "its PDF too" (statusOf (← call owner .get s!"upcoming/{id}/files/ticket.pdf")) 404
+    s.eq "pushed again: refused" (statusOf (← call travel .put "documents/trip-1" changed)) 409
+    let r ← call travel .get "documents/trip-1"
+    s.eq "and still withdrawn" (statusOf r, json r "status") (200, Json.str "withdrawn")
+
+    -- One already past is not shown.
+    let past := (Json.mkObj [("kind", "meeting"), ("title", "Yesterday's call"),
+      ("starts", toJson (now - 86400))]).compress
+    let r ← call travel .put "documents/past" past
+    s.eq "past: taken, not shown" (statusOf r, json r "shown") (200, Json.bool false)
+    let r ← call owner .get "upcoming"
+    s.check "not upcoming" (!((json r "upcoming").getArr?.toOption.getD #[]).any
+      (·.getObjValD "id" == json r "id"))
+
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   transitions s
@@ -330,6 +550,9 @@ def main : IO UInt32 := do
   page s
   signIn s
   store s
+  documentValidation s
+  documentStore s
+  documentApi s
   let failures ← s.failures.get
   if failures.isEmpty then
     IO.println "all passed"

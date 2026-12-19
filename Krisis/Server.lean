@@ -13,9 +13,10 @@ Two kinds of principal:
 - **the owner**, signed in through the identity provider (a session cookie) or by bearer token:
   reads what is waiting and answers questions;
 - **an asker**, by name and bearer token: asks, reads and withdraws its own decisions, reports
-  them resolved, and reports the set it still has open. Every asker route names an
-  `external_id`, and the asker's name is the `source` it is looked up under, so an asker cannot
-  so much as name another's decision.
+  them resolved, and reports the set it still has open; pushes, updates and withdraws the
+  documents the owner will need, and their files. Every asker route names an `external_id`, and
+  the asker's name is the `source` it is looked up under, so an asker cannot so much as name
+  another's decision or document.
 
 Nobody approves anything here: an approval is decided at its link, and krisis only lists it.
 -/
@@ -36,7 +37,9 @@ def AppContext.withDb (ctx : AppContext) (act : Db.Conn → IO α) : IO α :=
 structure Req where
   method : Method
   segments : List String
+  /-- The body as text; empty if it is not UTF-8. -/
   body : String
+  bytes : ByteArray := .empty
   header : String → Option String
 
 /-- The token of `Authorization: Bearer <token>`; the scheme is matched without regard to case. -/
@@ -48,10 +51,17 @@ def bearerOf (header : String → Option String) : Option String := do
 /-- The largest request body read: a decision's fields at their limits fit with room to spare. -/
 def maxBodyBytes : Nat := 64 * 1024
 
+/-- The largest body of a request to this path: a file upload's is a file's. -/
+def bodyLimit : List String → Nat
+  | ["documents", _, "files", _] => maxFileBytes
+  | _ => maxBodyBytes
+
 structure ApiResponse where
   status : Std.Http.Status := .ok
   body : Json := Json.mkObj []
   headers : List (String × String) := []
+  /-- A file instead of JSON: its type and bytes. -/
+  file : Option (String × ByteArray) := none
 
 inductive ApiError where
   | badRequest (msg : String)
@@ -59,6 +69,7 @@ inductive ApiError where
   | forbidden (msg : String)
   | notFound (msg : String)
   | conflict (msg : String) (current : Option Decision)
+  | docConflict (msg : String) (current : Json)
   | tooMany (msg : String)
   | tooLarge
   | server (msg : String)
@@ -70,10 +81,11 @@ def ApiError.toResponse : ApiError → ApiResponse
   | .notFound m => { status := .notFound, body := Json.mkObj [("error", m)] }
   | .conflict m d => { status := .conflict
                        body := Json.mkObj [("error", m), ("decision", toJson (d.map (·.toJson)))] }
+  | .docConflict m d => { status := .conflict, body := Json.mkObj [("error", m), ("document", d)] }
   | .tooMany m => { status := .tooManyRequests, body := Json.mkObj [("error", m)] }
   | .tooLarge => { status := .payloadTooLarge
-                   body := Json.mkObj [("error",
-                     s!"a request body is at most {maxBodyBytes} bytes")] }
+                   body := Json.mkObj [("error", s!"a request body is at most {maxBodyBytes} \
+                     bytes, a file at most {maxFileBytes}")] }
   | .server m => { status := .internalServerError, body := Json.mkObj [("error", m)] }
 
 abbrev ApiM := ExceptT ApiError IO
@@ -169,6 +181,52 @@ def reconcile (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse 
   let closed ← ctx.dbM (Db.reconcile · source stillOpen (← liftIO nowSeconds))
   ok (Json.mkObj [("closed", toJson closed)])
 
+/-! ## Documents, from agents -/
+
+def docOutcome (now : Int) : Db.DocOutcome → ApiM ApiResponse
+  | .ok d => ok (d.toJson now)
+  | .notFound => fail (.notFound "no such document")
+  | .conflict d why => fail (.docConflict why (d.toJson now))
+
+def push (ctx : AppContext) (source ext : String) (r : Req) : ApiM ApiResponse := do
+  let p ← match Pushed.ofJson (← parseJson r.body) >>= Pushed.validate with
+    | .ok p => pure p
+    | .error e => fail (.badRequest e)
+  let now ← liftIO nowSeconds
+  match ← ctx.dbM (Db.push · source ext p now) with
+  | .ok d => ok (d.toJson now)
+  | .withdrawn d =>
+    fail (.docConflict s!"{ext} is withdrawn; push it under a new external id" (d.toJson now))
+  | .full => fail (.tooMany s!"{Db.maxShownPerSource} documents are on the list already")
+
+def fileName (s : String) : ApiM String :=
+  if validFileName s then pure s
+  else fail (.badRequest s!"a file name is up to {maxFileName} letters, digits and . _ -, \
+    not starting with a dot")
+
+def upload (ctx : AppContext) (source ext name : String) (r : Req) : ApiM ApiResponse := do
+  let type := mediaType ((r.header "content-type").getD "")
+  if let .error e := checkFile type r.bytes then fail (.badRequest e)
+  let now ← liftIO nowSeconds
+  docOutcome now (← ctx.dbM (Db.putFile · source ext name type r.bytes now))
+
+def documentRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse := do
+  let now ← liftIO nowSeconds
+  match r.method, r.segments with
+  | .get, ["documents"] =>
+    let ds ← ctx.dbM (Db.docsOfSource · source)
+    ok (Json.mkObj [("documents", Json.arr (ds.map (·.toJson now)))])
+  | .put, ["documents", e] => push ctx source (← externalId e) r
+  | .get, ["documents", e] =>
+    let some d ← ctx.dbM (Db.findDoc? · source (← externalId e)) | fail (.notFound "no such document")
+    ok (d.toJson now)
+  | .delete, ["documents", e] =>
+    docOutcome now (← ctx.dbM (Db.withdrawDoc · source (← externalId e) now))
+  | .put, ["documents", e, "files", f] => upload ctx source (← externalId e) (← fileName f) r
+  | .delete, ["documents", e, "files", f] =>
+    docOutcome now (← ctx.dbM (Db.deleteFile · source (← externalId e) (← fileName f) now))
+  | _, _ => fail (.notFound "no such endpoint")
+
 def askerRoutes (ctx : AppContext) (asker : Asker) (r : Req) : ApiM ApiResponse := do
   let source := asker.name
   match r.method, r.segments with
@@ -181,6 +239,7 @@ def askerRoutes (ctx : AppContext) (asker : Asker) (r : Req) : ApiM ApiResponse 
     ok (← mine ctx source ext).toJson
   | .delete, ["asked", e] => askerEvent ctx source (← externalId e) .withdraw
   | .post, ["asked", e, "resolve"] => askerEvent ctx source (← externalId e) .resolve
+  | _, "documents" :: _ => documentRoutes ctx source r
   | _, _ => fail (.notFound "no such endpoint")
 
 /-! ## The owner -/
@@ -208,6 +267,13 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     let some d ← ctx.dbM (Db.get? · id) | fail (.notFound "no such decision")
     ok d.toJson
   | .post, ["decisions", id, "answer"] => answer ctx id r
+  | .get, ["upcoming"] =>
+    let now ← liftIO nowSeconds
+    let ds ← ctx.dbM (Db.upcoming · now)
+    ok (Json.mkObj [("upcoming", Json.arr (ds.map (·.toJson now)))])
+  | .get, ["upcoming", id, "files", name] =>
+    let some f ← ctx.dbM (Db.fileOf? · id name) | fail (.notFound "no such file")
+    pure { file := some f }
   | _, _ => fail (.notFound "no such endpoint")
 
 /-- Who may reach what: the owner the list, an asker its own decisions. -/
@@ -222,7 +288,9 @@ def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := 
            headers := [("Set-Cookie",
              s!"{ctx.sessionCookie}={ctx.cookieAttrs "Strict"}; Max-Age=0")] }
   | .owner _, _, "asked" :: _ => fail (.forbidden "only an asker asks")
+  | .owner _, _, "documents" :: _ => fail (.forbidden "only an agent pushes documents")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
+  | .asker _, _, "upcoming" :: _ => fail (.forbidden "only the owner reads what is upcoming")
   | .owner _, _, _ => ownerRoutes ctx r
   | .asker a, _, _ => askerRoutes ctx a r
 
@@ -240,7 +308,18 @@ def runApi (ctx : AppContext) (p : Principal) (r : Req) : IO ApiResponse := do
 def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
+/-- A file is sent as exactly what it was checked to be, and opened in place where the browser
+    can; it runs nothing of krisis's. -/
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
+  if let some (type, bytes) := r.file then
+    (Response.withStatus r.status
+      |>.header! "Content-Type" type
+      |>.header! "Content-Disposition" "inline"
+      |>.header! "Cache-Control" "private, no-store"
+      |>.header! "X-Content-Type-Options" "nosniff"
+      |>.header! "X-Frame-Options" "DENY"
+      |>.header! "Referrer-Policy" "no-referrer").fromBytes bytes
+  else
   (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status
     |>.header! "Cache-Control" "no-store"
     |>.header! "X-Content-Type-Options" "nosniff")).json r.body.compress
@@ -400,12 +479,12 @@ instance : Handler AppHandler where
         if req.line.method != .get && req.line.method != .head &&
             headerValue req "origin" != ctx.config.publicOrigin then
           return ← apiError (.forbidden "a change by session comes from the page itself")
-      let body ← try
-          some <$> req.body.readAll (maximumSize := some (maxBodyBytes.toUInt64))
+      let bytes ← try
+          some <$> req.body.readAll (maximumSize := some (bodyLimit rest).toUInt64)
         catch _ => pure none
-      let some body := body | apiError .tooLarge
-      let r : Req := { method := req.line.method, segments := rest, body
-                       header := headerValue req }
+      let some (bytes : ByteArray) := bytes | apiError .tooLarge
+      let r : Req := { method := req.line.method, segments := rest, bytes
+                       body := (String.fromUTF8? bytes).getD "", header := headerValue req }
       return ((← buildResponse (← (runApi ctx p r : IO ApiResponse)) : Response Body.Full) :
         Response Body.Any)
     | _, _, _ => return ((← serveStatic ctx req.line.method segs : Response Body.Full) :
