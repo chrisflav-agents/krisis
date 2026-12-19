@@ -162,6 +162,10 @@ def page (s : Suite) : IO Unit := do
   s.eq "an absolute path is the page" (Server.staticFile ["/etc/hostname"]) "index.html"
   s.eq "a climb is the page" (Server.staticFile ["..", "config.json"]) "index.html"
   s.eq "the database is the page" (Server.staticFile ["krisis.db"]) "index.html"
+  s.eq "the service worker" (Server.staticFile ["sw.js"]) "sw.js"
+  s.eq "the manifest" (Server.contentTypeOf (Server.staticFile ["manifest.webmanifest"]))
+    "application/manifest+json"
+  s.eq "an icon" (Server.contentTypeOf (Server.staticFile ["icon-192.png"])) "image/png"
 
 def signIn (s : Suite) : IO Unit := do
   IO.println "signing in"
@@ -595,6 +599,429 @@ def documentApi (s : Suite) : IO Unit := do
     s.eq "no file for it" (statusOf (← call travel .put "documents/call/files/a.pdf" (bytes := pdf)
       (type := "application/pdf"))) 409
 
+/-! ## Push messages: the cryptography, against the RFCs' examples -/
+
+def b64 (s : String) : ByteArray := (Encoding.unbase64url s).getD .empty
+def hex (b : ByteArray) : String := Crypto.toHex b
+
+def crypto (s : Suite) : IO Unit := do
+  IO.println "cryptography"
+  s.eq "HMAC-SHA-256, RFC 4231 case 1"
+    (hex (Crypto.hmacSha256 (ByteArray.mk (Array.replicate 20 0x0b)) "Hi There".toUTF8))
+    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+  s.eq "HMAC-SHA-256, RFC 4231 case 2"
+    (hex (Crypto.hmacSha256 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8))
+    "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+  s.eq "HMAC-SHA-256 with a key longer than a block, RFC 4231 case 6"
+    (hex (Crypto.hmacSha256 (ByteArray.mk (Array.replicate 131 0xaa))
+      "Test Using Larger Than Block-Size Key - Hash Key First".toUTF8))
+    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+  let prk := Crypto.hkdfExtract (Crypto.unhex "000102030405060708090a0b0c")
+    (ByteArray.mk (Array.replicate 22 0x0b))
+  s.eq "HKDF-Extract, RFC 5869 A.1" (hex prk)
+    "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+  s.eq "HKDF-Expand, RFC 5869 A.1" (hex (Crypto.hkdfExpand prk (Crypto.unhex "f0f1f2f3f4f5f6f7f8f9") 42))
+    ("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf" ++ "34007208d5b887185865")
+  s.eq "AES-128, FIPS 197 C.1" (hex ((Aes.Key.ofBytes (Crypto.unhex "000102030405060708090a0b0c0d0e0f")).encryptBlock
+    (Crypto.unhex "00112233445566778899aabbccddeeff"))) "69c4e0d86a7b0430d8cdb78070b4c55a"
+  s.eq "AES-GCM, McGrew-Viega case 2" (hex (Aes.gcmEncrypt (ByteArray.mk (Array.replicate 16 0))
+    (ByteArray.mk (Array.replicate 12 0)) (ByteArray.mk (Array.replicate 16 0))))
+    "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
+  let k4 := Crypto.unhex "feffe9928665731c6d6a8f9467308308"
+  let iv4 := Crypto.unhex "cafebabefacedbaddecaf888"
+  let p4 := Crypto.unhex ("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72" ++
+    "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+  let a4 := Crypto.unhex "feedfacedeadbeeffeedfacedeadbeefabaddad2"
+  let c4 := Aes.gcmEncrypt k4 iv4 p4 a4
+  s.eq "AES-GCM with additional data, McGrew-Viega case 4" (hex c4)
+    ("42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e" ++
+     "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091" ++
+     "5bc94fbc3221a5db94fae95ae7121a47")
+  s.check "and back" ((Aes.gcmDecrypt k4 iv4 c4 a4).map (·.toList) == some p4.toList)
+  s.check "not if a byte changed" (Aes.gcmDecrypt k4 iv4 (c4.set! 3 (c4[3]! ^^^ 1)) a4).isNone
+  -- RFC 8188 §3.1: one record, no key id.
+  let salt := b64 "I1BsxtFttlv3u_Oo94xnmw"
+  let prk := Crypto.hkdfExtract salt (b64 "yqdlZ-tYemfogSmv7Ws5PQ")
+  let cek := Crypto.hkdfExpand prk ("Content-Encoding: aes128gcm".toUTF8.push 0) 16
+  let nonce := Crypto.hkdfExpand prk ("Content-Encoding: nonce".toUTF8.push 0) 12
+  let body := salt ++ ByteArray.mk #[0, 0, 0x10, 0, 0] ++
+    Aes.gcmEncrypt cek nonce ("I am the walrus".toUTF8.push 2)
+  s.eq "aes128gcm, RFC 8188 §3.1" (Encoding.base64url body)
+    "I1BsxtFttlv3u_Oo94xnmwAAEAAA-NAVub2qFgBEuQKRapoZu-IxkIva3MEB1PD-ly8Thjg"
+
+  -- RFC 6979 A.2.5: P-256, SHA-256.
+  let d := P256.ofBytes (Crypto.unhex "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+  let pub := P256.publicKey d
+  s.eq "a P-256 public key, RFC 6979 A.2.5" (pub.map fun (x, y) => (hex (P256.toBytes x), hex (P256.toBytes y)))
+    (some ("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6",
+           "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"))
+  let sig := P256.sign d "sample".toUTF8
+  s.eq "a deterministic ECDSA signature, RFC 6979 A.2.5" (hex sig)
+    ("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716" ++
+     "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+  s.eq "and of another message" (hex (P256.sign d "test".toUTF8))
+    ("f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367" ++
+     "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+  s.check "it verifies" (pub.any (P256.verify · "sample".toUTF8 sig))
+  s.check "not for another message" (!pub.any (P256.verify · "sampel".toUTF8 sig))
+  s.check "a point off the curve is refused"
+    (P256.decodePoint (ByteArray.mk #[4] ++ ByteArray.mk (Array.replicate 64 1))).isNone
+
+def webPush (s : Suite) : IO Unit := do
+  IO.println "web push"
+  -- RFC 8291 §5 and appendix A.
+  let sub : WebPush.Subscription :=
+    { endpoint := "https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV"
+      p256dh := b64 ("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcx" ++
+        "aOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
+      auth := b64 "BTBZMqHH6r4Tts7J_aSIgg" }
+  let asPrivate := P256.ofBytes (b64 "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")
+  let uaPrivate := P256.ofBytes (b64 "q1dXpw3UpT5VOmu_cf_v6ih07Aems3njxI-JWgLcM94")
+  let salt := b64 "DGv6ra1nlYgDCS1FRnbzlw"
+  let asPublic := (P256.publicKey asPrivate).map P256.encodePoint
+  s.eq "the sender's public key" (asPublic.map Encoding.base64url)
+    (some ("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIg" ++
+      "Dll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"))
+  let secret := (P256.decodePoint sub.p256dh).bind (P256.ecdh asPrivate)
+  s.eq "the shared secret" (secret.map Encoding.base64url)
+    (some "kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs")
+  s.eq "the same from the other side" ((asPublic.bind P256.decodePoint).bind (P256.ecdh uaPrivate)
+    |>.map Encoding.base64url) (some "kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs")
+  let (cek, nonce) := WebPush.deriveKeys (secret.getD .empty) sub.auth sub.p256dh
+    (asPublic.getD .empty) salt
+  s.eq "the content encryption key and nonce" (Encoding.base64url cek, Encoding.base64url nonce)
+    ("oIhVW04MRdy2XN9CiKLxTg", "4h_95klXJ5E_qnoN")
+  let body := WebPush.encrypt sub asPrivate salt "When I grow up, I want to be a watermelon".toUTF8
+  s.eq "the push message, RFC 8291 §5" (body.toOption.map Encoding.base64url)
+    (some ("DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml" ++
+      "mlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPT" ++
+      "pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"))
+  -- The device's side: decrypt what was sent, padding and all.
+  let padded := WebPush.encrypt sub asPrivate salt "hello".toUTF8 (WebPush.padFor 5)
+  let opened := padded.toOption.bind fun b =>
+    Aes.gcmDecrypt cek nonce (b.extract 86 b.size)
+  s.eq "padded to a block, and the device reads it" (padded.toOption.map (·.size),
+    opened.map fun o => (o.extract 0 6).toList)
+    (some (86 + WebPush.padBlock + 16), some ("hello".toUTF8.push 2).toList)
+  s.check "a subscription's key must be a point"
+    (WebPush.encrypt { sub with p256dh := ByteArray.mk (Array.replicate 65 4) } asPrivate salt
+      .empty matches .error _)
+  s.check "nothing longer than one record"
+    (WebPush.encrypt sub asPrivate salt (ByteArray.mk (Array.replicate 4000 0)) matches .error _)
+
+  -- VAPID, RFC 8292.
+  let key := P256.ofBytes (Crypto.unhex "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+  let token := WebPush.vapidToken key "https://push.example.net" "mailto:push@example.com" 1453523768
+  let parts := token.splitOn "."
+  let json (p : String) := (Encoding.unbase64url p).bind (String.fromUTF8? ·) |>.map
+    (Json.parse · |>.toOption) |>.join
+  s.eq "a VAPID token's header" ((json (parts.getD 0 "")).map (·.compress))
+    (some "{\"alg\":\"ES256\",\"typ\":\"JWT\"}")
+  s.eq "its claims" ((json (parts.getD 1 "")).map (·.compress))
+    (some "{\"aud\":\"https://push.example.net\",\"exp\":1453523768,\"sub\":\"mailto:push@example.com\"}")
+  s.check "its signature, by the key" ((P256.publicKey key).any fun q => P256.verify q
+    s!"{parts.getD 0 ""}.{parts.getD 1 ""}".toUTF8 (b64 (parts.getD 2 "")))
+  let pub := (P256.publicKey key).map P256.encodePoint |>.getD .empty
+  s.check "the Authorization header" ((WebPush.vapidAuthorization key pub "https://push.example.net"
+    "mailto:push@example.com" 1453523768).startsWith s!"vapid t={token}, k=")
+  s.eq "the audience of an endpoint" (WebPush.audienceOf "https://fcm.googleapis.com/fcm/send/abc:x")
+    (some "https://fcm.googleapis.com")
+  s.eq "with a port" (WebPush.audienceOf "https://push.example.net:8443/p?x") (some "https://push.example.net:8443")
+  s.eq "not over http" (WebPush.audienceOf "http://push.example.net/p") none
+  s.eq "no user part" (WebPush.audienceOf "https://a@evil.example/p") none
+  s.check "Apple's push service is allowed" (WebPush.defaultHosts.any
+    (WebPush.hostMatches · "web.push.apple.com"))
+  s.check "not a lookalike" (!WebPush.defaultHosts.any (WebPush.hostMatches · "push.apple.com.evil.example"))
+  s.check "nor a host of the same ending" (!WebPush.hostMatches "*.push.apple.com" "evilpush.apple.com")
+
+  -- Key files.
+  let pem := "-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIFzGXXaldssA6xdLaw3KxxkPPq4LcYivXqzXWTTDr2q+oAoGCCqGSM49
+AwEHoUQDQgAEudu6C2CdtGuSuHl/i0lUcAkrGC5593kuEkDKV0Vriqj+ikEGj4Ur
+XDVeklzrmX7Sv3YlxHR9WMwI9h5NsUjKBw==
+-----END EC PRIVATE KEY-----
+"
+  s.eq "a key from openssl's PEM, and its public key"
+    ((WebPush.parsePrivateKey pem).toOption.bind P256.publicKey |>.map (Encoding.base64url ∘ P256.encodePoint))
+    (some ("BLnbugtgnbRrkrh5f4tJVHAJKxguefd5LhJAyldFa4qo_opBBo-FK1w1XpJc65l-" ++
+      "0r92JcR0fVjMCPYeTbFIygc"))
+  s.eq "a key in base64url" (WebPush.parsePrivateKey "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw\n"
+    |>.toOption) (some asPrivate)
+  s.check "not a key" (WebPush.parsePrivateKey "abc" matches .error _)
+  s.check "not zero" (WebPush.parsePrivateKey (Encoding.base64url (ByteArray.mk (Array.replicate 32 0)))
+    matches .error _)
+
+/-! ## Notifications: when the owner hears of what -/
+
+/-- 2026-12-21 00:00 UTC, a Monday. -/
+def monday : Int := 1798156800
+
+def hm (h m : Nat) : Int := monday + h * 3600 + m * 60
+
+def berlin : Notify.Zone := .fixed 3600
+
+def urgentQuestion : Asked := { question with urgency := .urgent }
+
+def decisionAt (id source : String) (a : Asked) (t : Int) : Decision :=
+  { id, source, externalId := id, asked := a, revision := 1, status := .open, askedAt := t
+    updatedAt := t }
+
+def docAt (id : String) (p : Pushed) (t : Int) : Document :=
+  { id, source := "travel", externalId := id, pushed := p, revision := 1, status := .active
+    pushedAt := t, updatedAt := t }
+
+def policy (s : Suite) : IO Unit := do
+  IO.println "notification policy"
+  let quiet : Notify.Settings := { quiet := some (22 * 60, 7 * 60), timeZone := "Europe/Berlin" }
+  let z := Notify.Zone.utc
+  -- In UTC for these: 22:00 to 07:00.
+  let at23 := hm 23 0
+  let q := Notify.decisionNotice (decisionAt "q" "ops" question at23) at23
+  s.eq "a question at once" ({ : Notify.Settings }.deliverAt z q at23) (some (at23, false))
+  s.eq "in quiet hours: at their end" (quiet.deliverAt z q at23) (some (hm 31 0, false))
+  let u := Notify.decisionNotice (decisionAt "u" "ops" urgentQuestion at23) at23
+  s.eq "an urgent one: at once, quiet hours or not" (quiet.deliverAt z u at23) (some (at23, false))
+  let digest : Notify.Settings := { modes := [(.question, .digest)], digestAt := #[9 * 60, 18 * 60] }
+  let at10 := hm 10 0
+  let q10 := { q with dueAt := at10 }
+  s.eq "in the digest: at the next digest time" (digest.deliverAt z q10 at10) (some (hm 18 0, true))
+  s.eq "the morning's, after the evening's" (digest.deliverAt z q10 (hm 19 0)) (some (hm 33 0, true))
+  s.eq "an urgent one does not wait for the digest"
+    (digest.deliverAt z { u with dueAt := at10 } at10) (some (at10, false))
+  let quietDigest := { digest with quiet := some (17 * 60, 8 * 60) }
+  s.eq "a digest time in quiet hours is skipped" (quietDigest.deliverAt z q10 at10)
+    (some (hm 33 0, true))
+  let muted : Notify.Settings := { sources := #[{ source := "ops", mode := .muted }] }
+  s.eq "a muted source: never" (muted.deliverAt z q at23) none
+  s.eq "not even urgent" (muted.deliverAt z u at23) none
+  s.eq "another source is heard" (muted.deliverAt z { q with source := "mail" } at23)
+    (some (at23, false))
+  let byKind : Notify.Settings := { sources := #[{ source := "ops", mode := .muted },
+    { source := "ops", topic := some .approval, mode := .immediate }] }
+  s.eq "a source's rule for a kind before its rule for all"
+    (byKind.modeFor "ops" .approval, byKind.modeFor "ops" .question) (.immediate, .muted)
+
+  -- Quiet hours and digests in the owner's time zone, summer time included.
+  let cet := Notify.Zone.fixed 3600
+  s.check "22:30 in Berlin is quiet" (quiet.quietAt cet (hm 21 30))
+  s.check "22:30 UTC is not 22:00 in Berlin, but 23:30" (quiet.quietAt cet (hm 22 30))
+  s.check "06:30 UTC is 07:30 in Berlin: not quiet" (!quiet.quietAt cet (hm 6 30))
+  s.eq "quiet hours end at 07:00 Berlin, 06:00 UTC" (quiet.quietEnd cet (hm 23 0)) (hm 30 0)
+  -- Summer time begins at 01:00 UTC on this Monday: from then on, UTC+2.
+  let dst : Notify.Zone := ⟨fun t => if t < hm 1 0 then 3600 else 7200⟩
+  s.eq "the end of the quiet hours across a change to summer time"
+    (quiet.quietEnd dst (hm 0 0) - hm 0 0) (5 * 3600)
+  s.eq "a digest at 09:00 local, in summer time"
+    ({ digest with timeZone := "x" }.nextDigest dst (hm 2 0)) (hm 7 0)
+  s.eq "the clock" (dst.clock (hm 12 5)) "14:05"
+
+  -- Documents: reminders before they are needed, and the day's pin.
+  let train := { ticket with starts := hm 8 0, ends := some (hm 12 0), remind := #[] }
+  let d := docAt "d" train (monday - 86400)
+  let plain : Notify.Settings := { pinToday := false }
+  s.eq "no reminder before its time" (plain.documentNotices z d (hm 6 0)).size 0
+  s.eq "the kind's reminder: a ticket an hour before"
+    ((plain.documentNotices z d (hm 7 0)).map (·.key)) #[s!"remind:d:{hm 8 0}:3600"]
+  let own := docAt "d" { train with remind := #[600, 7200] } (monday - 86400)
+  s.eq "its own lead times, if it says"
+    ((plain.documentNotices z own (hm 7 55)).map (·.key))
+    #[s!"remind:d:{hm 8 0}:600", s!"remind:d:{hm 8 0}:7200"]
+  s.eq "no reminder once it started" (plain.documentNotices z d (hm 8 30)).size 0
+  let pinned : Notify.Settings := { morning := 7 * 60 }
+  s.eq "pinned in the morning of its day, or at its start"
+    (pinned.pinAt z (hm 8 0), pinned.pinAt z (hm 6 0)) (hm 7 0, hm 6 0)
+  s.eq "a pin and its reminder at 07:00"
+    ((pinned.documentNotices z d (hm 7 0)).map (·.key))
+    #[s!"remind:d:{hm 8 0}:3600", s!"pin:d:{hm 8 0}"]
+  s.eq "the pin stays due until it is past" ((pinned.documentNotices z d (hm 11 0)).map (·.key))
+    #[s!"pin:d:{hm 8 0}"]
+  s.eq "nothing once it is past" (pinned.documentNotices z d (hm 12 0)).size 0
+  -- A 05:30 train with quiet hours until 07:00: its reminder cannot wait for their end.
+  let early := docAt "e" { train with starts := hm 5 30 } (monday - 86400)
+  let r := (plain.documentNotices z early (hm 4 30))[0]!
+  s.eq "a reminder in quiet hours: at their end if that is soon enough"
+    (quiet.deliverAt z { r with deadline := some (hm 9 0) } (hm 4 30)) (some (hm 7 0, false))
+  s.eq "else when it is due" (quiet.deliverAt z r (hm 4 30)) (some (hm 4 30, false))
+
+  -- Messages.
+  let now := hm 7 0
+  let m := Notify.ofDecision (decisionAt "q" "ops" question now) now
+  s.eq "a question's notification" (m.tag, m.title, m.url, m.answer)
+    ("decision:q", "Restart the backup job?", "/#decision=q", some ("q", 1, #["yes", "no"]))
+  s.check "answered from its buttons, and not urgent" (!m.urgent && !m.requireInteraction)
+  let mu := Notify.ofDecision (decisionAt "u" "ops" urgentQuestion now) now
+  s.check "an urgent one wakes the device and stays" (mu.urgent && mu.requireInteraction)
+  let many := { question with options := #["a", "b", "c", "d"] }
+  s.eq "no buttons for four options" (Notify.ofDecision (decisionAt "q" "ops" many now) now).answer none
+  let ma := Notify.ofDecision (decisionAt "a" "gate" approval now) now
+  s.eq "an approval names where it is decided" (ma.body, ma.answer)
+    ("approval · gate: decided at approvals.example.org", none)
+  let md := pinned.ofDocument z d now false
+  s.eq "a ticket's reminder" (md.tag, md.title, md.body, md.requireInteraction, md.hideAt)
+    ("document:d", "ICE 597 Bonn → München", "08:00 (in 1 h) · Bonn Hbf, platform 3", true,
+     some (hm 12 0))
+  let tomorrow := plain.ofDocument z d (hm 8 0 - 86400) false
+  s.eq "the day before, not pinned" (tomorrow.body, tomorrow.requireInteraction)
+    ("tomorrow 08:00 (in 24 h) · Bonn Hbf, platform 3", false)
+  let mp := pinned.ofDocument z d (hm 9 0) true
+  s.eq "the pin, once it started: quiet" (mp.body, mp.silent, mp.renotify)
+    ("now, until 12:00 · Bonn Hbf, platform 3", true, false)
+  let long := { m with body := String.ofList (List.replicate 5000 'x') }
+  s.check "a long message is shortened to fit" ((long.encode WebPush.maxPlaintext).size ≤
+    WebPush.maxPlaintext)
+  let wide := { m with title := String.ofList (List.replicate 2000 '€') }
+  s.check "however it is made up" ((wide.encode WebPush.maxPlaintext).size ≤ WebPush.maxPlaintext)
+
+  -- Grouping a round.
+  let dn (k : String) (digest : Bool) (due : Notify.Due) : Notify.DueNotice := { key := k, digest, due }
+  let qs := (List.range 5).toArray.map fun i =>
+    dn s!"decision:{i}" false (.decision (decisionAt s!"{i}" "ops" question now))
+  let plan := pinned.plan z now (qs.extract 0 2)
+  s.eq "two decisions: one notification each" (plan.map (·.2)) #[#["decision:0"], #["decision:1"]]
+  let plan := pinned.plan z now (qs.push (dn "decision:u" false
+    (.decision (decisionAt "u" "ops" urgentQuestion now))))
+  s.eq "a burst: urgent alone, the rest as one"
+    (plan.map (·.1.tag)) #["decision:u", "digest"]
+  s.eq "the burst delivers them all" (plan[1]!.2.size) 5
+  let plan := pinned.plan z now #[dn "remind:d" false (.document d false),
+    dn "pin:d" false (.document d true)]
+  s.eq "a document once, as its reminder" (plan.map fun (m, ks) => (m.silent, ks.size)) #[(false, 2)]
+  let plan := pinned.plan z now #[dn "decision:0" true (.decision (decisionAt "0" "ops" question now)),
+    dn "decision:1" true (.decision (decisionAt "1" "ops" question now))]
+  s.eq "the digest" (plan.map fun (m, ks) => (m.tag, m.title, ks.size)) #[("digest", "2 things for you", 2)]
+
+  -- Settings as JSON.
+  let custom : Notify.Settings :=
+    { modes := [(.question, .digest), (.approval, .immediate), (.document, .muted)]
+      sources := #[{ source := "ops", topic := some .question, mode := .muted }]
+      digestAt := #[8 * 60, 20 * 60 + 30], quiet := some (22 * 60, 6 * 60 + 15)
+      timeZone := "Europe/Berlin", pinToday := false, morning := 6 * 60 }
+  s.check "settings, and back" ((Notify.Settings.ofJson custom.toJson).toOption == some custom)
+  s.check "the defaults from nothing" ((Notify.Settings.ofJson (Json.mkObj [])).toOption == some {})
+  let bad (k : String) (v : Json) := Notify.Settings.ofJson (Json.mkObj [(k, v)]) matches .error _
+  s.check "a time is HH:MM" (bad "digest_at" (toJson #["9"]) && bad "morning" "25:00")
+  s.check "a mode is one of three" (bad "kinds" (Json.mkObj [("question", "loudly")]))
+  s.check "no way out of the time zone database" (bad "time_zone" "../../etc/passwd" &&
+    bad "time_zone" "/etc/localtime")
+  s.check "lead times within 30 days" (bad "lead_minutes" (Json.mkObj [("ticket", (50000 : Nat))]))
+  s.check "an urgency" ((Asked.ofJson (Json.mkObj [("kind", "question"), ("title", "x"),
+    ("urgency", "urgent")])).toOption.map (·.urgency) == some .urgent)
+  s.check "or none" ((Asked.ofJson (Json.mkObj [("kind", "question"), ("title", "x")])).toOption.map
+    (·.urgency) == some .normal)
+  s.check "but not any" (Asked.ofJson (Json.mkObj [("kind", "question"), ("title", "x"),
+    ("urgency", "now!")]) matches .error _)
+
+/-- The notifier's rounds against a database, with a stand-in for the push services. -/
+def notifierRounds (s : Suite) : IO Unit := do
+  IO.println "notifier"
+  withTempDb fun conn => do
+    let db ← Std.Mutex.new conn
+    let sent ← IO.mkRef (#[] : Array Notify.Message)
+    let round (now : Int) (delivered : Bool := true) : IO (Array String) := do
+      sent.set #[]
+      Notifier.tick db (fun m => do sent.modify (·.push m); pure delivered) now
+      return (← sent.get).map (·.tag)
+    Db.setNotificationSettings conn { quiet := some (22 * 60, 7 * 60), pinToday := false }
+    let night := hm 23 0
+    let q ← askOk conn "ops" "q1" question night
+    let u ← askOk conn "ops" "u1" urgentQuestion night
+    s.eq "at night, only the urgent question" (← round night) #[s!"decision:{u.id}"]
+    s.eq "and only once" (← round (night + 30)) #[]
+    s.eq "the other when the quiet hours end" (← round (hm 31 0)) #[s!"decision:{q.id}"]
+    let train := { ticket with starts := hm 33 0, ends := some (hm 35 0), remind := #[] }
+    let d ← pushOk conn "travel" "train" train (hm 31 0)
+    s.eq "a document: nothing yet" (← round (hm 31 1)) #[]
+    s.eq "its reminder an hour before" (← round (hm 32 0)) #[s!"document:{d.id}"]
+    s.eq "moved: reminded again, of its new time" (← do
+      let _ ← pushOk conn "travel" "train" { train with starts := hm 34 0 } (hm 32 1)
+      round (hm 33 0)) #[s!"document:{d.id}"]
+    -- What closes before it goes out is not told of.
+    Db.setNotificationSettings conn
+      { modes := [(.question, .digest)], digestAt := #[18 * 60], pinToday := false }
+    let later ← askOk conn "ops" "q2" question (hm 34 0)
+    s.eq "held for the digest" (← round (hm 34 0)) #[]
+    let _ ← Db.apply conn later.id .answer (hm 35 0) (some "yes") (some 1)
+    s.eq "answered before it: not told" (← round (hm 42 0)) #[]
+    -- A message that reaches no device is tried again, for an hour.
+    let v ← askOk conn "ops" "u2" urgentQuestion (hm 43 0)
+    s.eq "not delivered" (← round (hm 43 0) (delivered := false)) #[s!"decision:{v.id}"]
+    s.eq "tried again" (← round (hm 43 1) (delivered := false)) #[s!"decision:{v.id}"]
+    s.eq "until an hour has passed" (← round (hm 44 1) (delivered := false)) #[s!"decision:{v.id}"]
+    s.eq "then given up" (← round (hm 44 2)) #[]
+
+/-- The owner's notification API, short of the socket. -/
+def notificationApi (s : Suite) : IO Unit := do
+  IO.println "notifications, by the API"
+  withTempDb fun conn => do
+    let key := P256.ofBytes (b64 "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")
+    let pub := P256.encodePoint ((P256.publicKey key).getD (0, 0))
+    let config : Config :=
+      { ownerTokenHash := some (Crypto.sha256Hex "owner")
+        askers := #[{ name := "travel", tokenHash := Crypto.sha256Hex "t" }] }
+    let ctx : Server.AppContext := { config, db := ← Std.Mutex.new conn
+                                     endpoints := ← Std.Mutex.new none
+                                     push := some { key, publicKey := pub, subject := "mailto:a@b" } }
+    let owner := Server.Principal.owner false
+    let call (p : Server.Principal) (method : Std.Http.Method) (path : String)
+        (body : String := "") :=
+      Server.runApi ctx p { method, segments := (path.splitOn "/").filter (!·.isEmpty), body
+                            header := fun _ => none }
+    let json (r : Server.ApiResponse) (k : String) : Json := (r.body.getObjVal? k).toOption.getD .null
+    let r ← call owner .get "notifications"
+    s.eq "the key a device subscribes with" (statusOf r, json r "push", json r "public_key")
+      (200, Json.bool true, Json.str (Encoding.base64url pub))
+    s.eq "and the sources to set apart" (json r "sources") (toJson #["travel"])
+    s.eq "an asker is not notified"
+      (statusOf (← call (.asker config.askers[0]!) .get "notifications")) 403
+    let device (endpoint : String) (p256dh : String := "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4") :=
+      (Json.mkObj [("endpoint", endpoint), ("label", "Pixel, Chrome"),
+        ("keys", Json.mkObj [("p256dh", p256dh), ("auth", "BTBZMqHH6r4Tts7J_aSIgg")])]).compress
+    let fcm := "https://fcm.googleapis.com/fcm/send/dXJ1:APA91b"
+    s.eq "no endpoint but at a push service"
+      (statusOf (← call owner .put "notifications/devices" (device "https://evil.example/x"))) 400
+    s.eq "nor over http"
+      (statusOf (← call owner .put "notifications/devices" (device "http://fcm.googleapis.com/x"))) 400
+    s.eq "nor a key off the curve" (statusOf (← call owner .put "notifications/devices"
+      (device fcm (Encoding.base64url (ByteArray.mk #[4] ++ ByteArray.mk (Array.replicate 64 1)))))) 400
+    let r ← call owner .put "notifications/devices" (device fcm)
+    s.eq "a device subscribed" (statusOf r, json r "id") (200, Json.str (Crypto.sha256Hex fcm))
+    let r ← call owner .get "notifications"
+    s.eq "and listed" ((json r "devices").getArrVal? 0 |>.toOption |>.map (·.getObjValD "label"))
+      (some (Json.str "Pixel, Chrome"))
+    let r ← call owner .put "notifications/settings" (Json.mkObj [("time_zone", "Mars/Olympus")]).compress
+    s.eq "a time zone the server knows" (statusOf r) 400
+    let r ← call owner .put "notifications/settings" (Json.mkObj [("quiet", Json.mkObj
+      [("from", "22:00"), ("until", "07:00")]), ("kinds", Json.mkObj [("document", "muted")])]).compress
+    s.eq "settings saved" (statusOf r, (json r "settings").getObjValD "quiet")
+      (200, Json.mkObj [("from", "22:00"), ("until", "07:00")])
+    s.eq "and kept" ((← Db.notificationSettings conn).kindMode .document) .muted
+    s.eq "a device removed" (statusOf (← call owner .delete s!"notifications/devices/{Crypto.sha256Hex fcm}")) 200
+    s.eq "and gone" (← Db.devices conn).size 0
+    let r ← call owner .post "notifications/test"
+    s.eq "a test without devices reaches none" (statusOf r, json r "devices") (200, Json.arr #[])
+
+/-- A database from before urgency takes the column, and keeps its decisions. -/
+def migration (s : Suite) : IO Unit := do
+  IO.println "migration"
+  let dir := ((← IO.getEnv "TMPDIR").filter (!·.isEmpty)).getD "/tmp"
+  let path : System.FilePath := dir / s!"krisis-test-{← randomId}.db"
+  try
+    let old ← SQLite.openWith path .readWriteCreate
+    old.exec "CREATE TABLE decision (id TEXT PRIMARY KEY, source TEXT NOT NULL,
+      external_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+      options TEXT NOT NULL, link TEXT, due INTEGER, expires INTEGER, revision INTEGER NOT NULL,
+      status TEXT NOT NULL, answer TEXT, asked_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      UNIQUE (source, external_id));
+      INSERT INTO decision VALUES ('old', 'ops', 'q0', 'question', 'Old', '', '[]', NULL, NULL,
+        NULL, 1, 'open', NULL, 1, 1)"
+    let db ← Db.connect path
+    s.eq "an old decision is normal" ((← Db.get? db "old").map (·.asked.urgency)) (some .normal)
+    let d ← askOk db "ops" "q1" urgentQuestion 5
+    s.eq "a new one urgent" ((← Db.get? db d.id).map (·.asked.urgency)) (some .urgent)
+  finally
+    for suffix in ["", "-shm", "-wal"] do
+      try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()
+
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   transitions s
@@ -607,6 +1034,12 @@ def main : IO UInt32 := do
   documentValidation s
   documentStore s
   documentApi s
+  crypto s
+  webPush s
+  policy s
+  notifierRounds s
+  notificationApi s
+  migration s
   let failures ← s.failures.get
   if failures.isEmpty then
     IO.println "all passed"

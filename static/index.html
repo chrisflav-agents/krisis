@@ -2,16 +2,25 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b6bcb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="krisis">
   <title>krisis</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header>
-    <h1>Waiting for you</h1>
+    <h1><a href="#" class="home">Waiting for you</a></h1>
     <span id="count" aria-live="polite"></span>
-    <button id="signout" type="button" hidden>Sign out</button>
+    <nav>
+      <a id="settings-link" href="#settings" hidden>Notifications</a>
+      <button id="signout" type="button" hidden>Sign out</button>
+    </nav>
   </header>
   <main>
     <a id="signin-link" class="button" href="/login" hidden>Sign in</a>
@@ -20,14 +29,92 @@
       <input id="token" type="password" autocomplete="current-password" required>
       <button type="submit">Sign in</button>
     </form>
+    <p id="offline" class="notice" role="status" hidden>
+      Offline: what is upcoming as this device last saw it. Questions need the network.
+    </p>
     <p id="error" class="error" role="alert" hidden></p>
-    <p id="empty" hidden>Nothing waits for a decision.</p>
-    <ol id="list"></ol>
-    <section id="upcoming" aria-labelledby="upcoming-title" hidden>
-      <h2 id="upcoming-title">Upcoming</h2>
-      <div id="groups"></div>
+    <div id="lists">
+      <p id="empty" hidden>Nothing waits for a decision.</p>
+      <ol id="list"></ol>
+      <section id="upcoming" aria-labelledby="upcoming-title" hidden>
+        <h2 id="upcoming-title">Upcoming</h2>
+        <div id="groups"></div>
+      </section>
+    </div>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h2 id="settings-title">Notifications</h2>
+      <div class="box">
+        <h3>This device</h3>
+        <p id="device-status"></p>
+        <p id="install-hint" class="notice" hidden>
+          On an iPhone or iPad, add krisis to the home screen first (Share, then Add to Home
+          Screen), and open it from there: Safari notifies only apps on the home screen.
+        </p>
+        <label for="device-label">Called</label>
+        <input id="device-label" maxlength="60" autocomplete="off">
+        <div class="actions">
+          <button id="push-enable" type="button">Notify this device</button>
+          <button id="push-disable" type="button" hidden>Stop notifying this device</button>
+          <button id="push-test" type="button" hidden>Send a test</button>
+        </div>
+        <p id="push-result" role="status"></p>
+        <h3>Devices notified</h3>
+        <ul id="devices"></ul>
+      </div>
+      <form id="settings-form" class="box">
+        <h3>What, and when</h3>
+        <table id="modes">
+          <thead><tr><th scope="col"></th><th scope="col">Questions</th>
+            <th scope="col">Approvals</th><th scope="col">Documents</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="hint">
+          An urgent question comes at once, in the digest and in quiet hours too; only
+          “never” silences it.
+        </p>
+        <label for="digest-at">Digest at</label>
+        <input id="digest-at" placeholder="09:00, 13:00, 18:00" autocomplete="off">
+        <p class="hint">Times of day, separated by commas; none for every hour.</p>
+        <fieldset>
+          <legend>
+            <label><input id="quiet-on" type="checkbox"> Quiet hours</label>
+          </legend>
+          <label>from <input id="quiet-from" type="time" value="22:00"></label>
+          <label>until <input id="quiet-until" type="time" value="07:00"></label>
+          <p class="hint">
+            Then only urgent questions come, and reminders that cannot wait until the end.
+          </p>
+        </fieldset>
+        <label for="time-zone">Time zone</label>
+        <input id="time-zone" autocomplete="off" placeholder="Europe/Berlin">
+        <fieldset>
+          <legend>Reminders before a document, unless it says</legend>
+          <div id="leads"></div>
+        </fieldset>
+        <label class="check">
+          <input id="pin-today" type="checkbox">
+          Keep the day's documents among the notifications until they are past, from
+          <input id="morning" type="time" value="07:00">
+        </label>
+        <div class="actions">
+          <button type="submit">Save</button>
+          <span id="saved" role="status"></span>
+        </div>
+      </form>
     </section>
   </main>
+  <dialog id="ticket" aria-labelledby="ticket-title">
+    <div class="head">
+      <span class="kind"></span>
+      <h2 id="ticket-title" class="title"></h2>
+    </div>
+    <p class="meta when"></p>
+    <p class="meta place" hidden></p>
+    <div class="images"></div>
+    <div class="actions"></div>
+    <p class="body note"></p>
+    <button class="close" type="button">Close</button>
+  </dialog>
   <template id="item">
     <li class="decision">
       <details>
@@ -59,7 +146,7 @@
     <li class="document">
       <div class="head">
         <span class="kind"></span>
-        <span class="title"></span>
+        <a class="title"></a>
       </div>
       <p class="meta when"></p>
       <p class="meta place" hidden></p>

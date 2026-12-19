@@ -21,9 +21,12 @@
 body {
   margin: 0 auto;
   max-width: 40rem;
-  padding: 1rem;
+  /* Installed on a phone, the page runs under the status bar and above the home indicator. */
+  padding: max(1rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right))
+    max(1rem, env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left));
   color: var(--fg);
   background: var(--bg);
+  -webkit-text-size-adjust: 100%;
 }
 
 header {
@@ -119,8 +122,24 @@ button,
   text-decoration: none;
 }
 
+h1 .home {
+  color: inherit;
+  text-decoration: none;
+}
+
+header nav {
+  margin-left: auto;
+  display: flex;
+  gap: 0.75rem;
+  align-items: baseline;
+}
+
+header nav a {
+  color: var(--accent);
+}
+
 #signout {
-  margin: 0 0 0 auto;
+  margin: 0;
   padding: 0.25rem 0.75rem;
 }
 
@@ -130,6 +149,12 @@ button,
 
 .error {
   color: #d1242f;
+}
+
+.notice {
+  border-left: 3px solid var(--accent);
+  padding: 0.25rem 0.75rem;
+  color: var(--muted);
 }
 
 /* Upcoming: what the owner will need soon, with its actions a thumb's reach away. */
@@ -156,6 +181,11 @@ h3 {
   display: flex;
   gap: 0.5rem;
   align-items: baseline;
+}
+
+.document a.title {
+  color: inherit;
+  text-decoration: none;
 }
 
 .document .meta {
@@ -223,4 +253,125 @@ h3 {
     flex: 1 1 100%;
     justify-content: center;
   }
+}
+
+/* A document opened as its ticket: the barcode as large as the screen allows. */
+
+dialog {
+  width: min(40rem, 100vw);
+  max-width: 100vw;
+  max-height: 100vh;
+  box-sizing: border-box;
+  margin: auto;
+  border: 0;
+  padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  color: var(--fg);
+  background: var(--bg);
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.5);
+}
+
+dialog .head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+
+dialog h2 {
+  margin: 0;
+}
+
+dialog .meta {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+}
+
+dialog .images img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 1rem 0;
+  /* A barcode scans off a white ground, in the dark too. */
+  background: #fff;
+}
+
+dialog .close {
+  width: 100%;
+}
+
+/* Notification settings. */
+
+.box {
+  border-top: 1px solid var(--line);
+  padding-bottom: 0.5rem;
+}
+
+.box label {
+  display: block;
+  margin: 0.5rem 0 0.25rem;
+}
+
+.box label.check,
+.box fieldset label {
+  display: inline-block;
+  margin-right: 1rem;
+}
+
+.box input:not([type="checkbox"]),
+.box select {
+  font: inherit;
+  padding: 0.25rem;
+  box-sizing: border-box;
+}
+
+#device-label,
+#digest-at,
+#time-zone {
+  width: 100%;
+}
+
+#leads input {
+  width: 5rem;
+}
+
+.box .actions button {
+  margin: 0;
+}
+
+.hint {
+  font-size: 0.85rem;
+  color: var(--muted);
+  margin: 0.25rem 0 0.75rem;
+}
+
+#modes {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+#modes th,
+#modes td {
+  text-align: left;
+  padding: 0.25rem 0.25rem 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+
+#modes select {
+  width: 100%;
+}
+
+#devices {
+  padding-left: 1.25rem;
+}
+
+#devices button {
+  margin: 0.25rem 0;
+  padding: 0.25rem 0.75rem;
+}
+
+legend label {
+  display: inline !important;
 }
