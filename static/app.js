@@ -362,6 +362,7 @@ async function refresh() {
     $("count").textContent = decisions.length ? String(decisions.length) : "";
     document.title = decisions.length ? "(" + decisions.length + ") krisis" : "krisis";
     if (upcoming.status === "fulfilled") closeStale(decisions, lastUpcoming);
+    syncDevice().catch(() => {});
     showError(null);
     route();
   } catch (e) {
@@ -524,6 +525,23 @@ async function unsubscribe() {
   await sub.unsubscribe();
 }
 
+// Once a page load, a device that was notified is subscribed again under the server's key if
+// that was replaced. One removed from the list stays removed.
+let synced = false;
+
+async function syncDevice() {
+  if (synced || !pushSupported() || Notification.permission !== "granted") return;
+  synced = true;
+  const sub = await subscription();
+  if (!sub) return;
+  notifications = await api("GET", "notifications");
+  const key = sub.options.applicationServerKey;
+  if (notifications.push && key && b64url(key) !== notifications.public_key) {
+    $("device-label").value = localStorage.getItem(labelKey) || guessLabel();
+    await subscribe();
+  }
+}
+
 // Settings.
 
 const modeWords = [["immediate", "at once"], ["digest", "in the digest"], ["muted", "never"]];
@@ -565,7 +583,7 @@ function sourceMode(settings, source, topic) {
 
 function fillSettings(n) {
   const s = n.settings;
-  const rows = [modeRow("Everyone", topics.map((t) => {
+  const rows = [modeRow("All", topics.map((t) => {
     const select = modeSelect(s.kinds[t], false);
     select.dataset.topic = t;
     return select;

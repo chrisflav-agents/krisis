@@ -34,7 +34,8 @@ def request (method url : String) (headers : List (String × String) := [])
     h.flush
     pure path
   try
-    let config := String.join (headers.map fun (k, v) => s!"header = {configQuote s!"{k}: {v}"}\n")
+    let config :=
+      String.join (headers.map fun (k, v) => s!"header = {configQuote s!"{k}: {v}"}\n")
       ++ (body.map fun b => s!"data-binary = {configQuote b}\n").getD ""
       ++ (file.map fun f => s!"data-binary = {configQuote s!"@{f}"}\n").getD ""
       ++ (proxy.map fun p => s!"proxy = {configQuote p}\n").getD ""

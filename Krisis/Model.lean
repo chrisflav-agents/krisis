@@ -221,7 +221,8 @@ def Decision.toJson (d : Decision) : Json :=
     ("kind", d.asked.kind.name), ("title", d.asked.title), ("body", d.asked.body),
     ("options", Lean.toJson d.asked.options), ("link", Lean.toJson d.asked.link),
     ("due", Lean.toJson d.asked.due), ("expires", Lean.toJson d.asked.expires),
-    ("urgency", d.asked.urgency.name), ("revision", d.revision), ("status", d.status.name), ("answer", Lean.toJson d.answer),
+    ("urgency", d.asked.urgency.name), ("revision", d.revision), ("status", d.status.name),
+    ("answer", Lean.toJson d.answer),
     ("asked_at", d.askedAt), ("updated_at", d.updatedAt)]
 
 end Krisis

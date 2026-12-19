@@ -476,7 +476,8 @@ def Settings.ofJson (j : Json) : Except String Settings := do
   let digestAt := (digestAt.toList.eraseDups.toArray).qsort (· < ·)
   let quiet : Option Json ← optField j "quiet"
   let quiet ← quiet.mapM fun q => do
-    pure (← clock "'quiet.from'" (q.getObjValD "from"), ← clock "'quiet.until'" (q.getObjValD "until"))
+    pure (← clock "'quiet.from'" (q.getObjValD "from"),
+      ← clock "'quiet.until'" (q.getObjValD "until"))
   let zone : Option String ← optField j "time_zone"
   let zone := zone.getD d.timeZone
   if !validZoneName zone then throw "'time_zone' is a time zone's name, e.g. Europe/Berlin"

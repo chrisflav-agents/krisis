@@ -22,6 +22,7 @@ whole reason krisis is a service of its own.
 | `options` | for a question: the answers to choose from, or none for free text |
 | `link` | for an approval: where it is decided; `https` only, shown in full |
 | `asked_at`, `due`, `expires` | when; `due` orders the list, `expires` ends it |
+| `urgency` | `normal` (the default) or `urgent`: an urgent one is notified at once (§9) |
 | `status` | `open`, `answered`, `resolved`, `withdrawn`, `expired` |
 | `answer` | the owner's, for a question: an option or text |
 
@@ -60,6 +61,11 @@ looks. Telling it sooner is for later; polling first.
   box; an approval opens to its summary and a button to the page where it is decided. Below it,
   what is upcoming (§7), each with its buttons.
 - The page refreshes the list every 15 s while it is open.
+- It installs as an app on a phone (a web app manifest and a service worker: Chrome on Android,
+  Safari from iOS 16.4 by Add to Home Screen) and notifies the owner's devices (§9). Without a
+  network it still shows what is upcoming, with the files, as the device last saw it; the list
+  of decisions needs the network. A document opens as its ticket, its images as large as the
+  screen allows.
 - The owner signs in through an OpenID Connect provider: krisis keeps no password. Where there
   is no provider, the owner is a token the page asks for once and keeps in the browser.
 - Later: the page updates when the list changes (server-sent events), and a count for a badge
@@ -113,7 +119,7 @@ An asker — its name is the `source` of what it asks:
 
 | | |
 | --- | --- |
-| `PUT /api/asked/<external_id>` | ask, or ask again: `kind`, `title`, `body`, `options`, `link`, `due`, `expires` |
+| `PUT /api/asked/<external_id>` | ask, or ask again: `kind`, `title`, `body`, `options`, `link`, `due`, `expires`, `urgency` |
 | `GET /api/asked/<external_id>` | its state, and the answer once there is one |
 | `POST /api/asked/<external_id>/resolve` | decided (an approval), or answer picked up (a question) |
 | `DELETE /api/asked/<external_id>` | withdraw |
@@ -135,6 +141,11 @@ The owner:
 | `POST /api/decisions/<id>/answer` | `{"revision": n, "answer": "…"}`; 409 if the question changed |
 | `GET /api/upcoming` | the documents not yet past, soonest first |
 | `GET /api/upcoming/<id>/files/<name>` | a document's file |
+| `GET /api/notifications` | the notification settings, the devices notified, the askers' names, and the VAPID public key a device subscribes with |
+| `PUT /api/notifications/settings` | the settings (§9) |
+| `PUT /api/notifications/devices` | subscribe a device: the browser's `PushSubscription` as JSON (`endpoint`, `keys.p256dh`, `keys.auth`) and a `label` |
+| `DELETE /api/notifications/devices/<id>` | stop notifying a device; its id is the SHA-256 of its endpoint, in hex |
+| `POST /api/notifications/test` | a message to every device, and what each push service said |
 | `DELETE /api/session` | sign out |
 
 Signing in: `GET /login` sends the browser to the provider; the provider sends it back to
@@ -163,7 +174,7 @@ to add it to the wallet, open the PDF or join the meeting.
 | `origin` | where the agent found it, one line: a mail's Message-ID, a notification's id |
 | `links` | up to 10 of `{"kind", "url", "label"?, "passcode"?}`, each `https` |
 | `files` | up to 5, uploaded on their own: PDF, PNG, JPEG or an Apple Wallet `.pkpass` |
-| `remind` | seconds before `starts` the owner wants to hear of it: kept for notifications, which are for later |
+| `remind` | seconds before `starts` the owner wants to hear of it (§9); none: the owner's lead time for the kind |
 | `status` | `active` or `withdrawn` |
 | `revision` | bumped whenever it changes, its files included |
 
@@ -227,6 +238,14 @@ A JSON file, `--config` (default `config.json`):
     "sessionHours": 12
   },
   "ownerTokenHash": "<sha-256 hex>",
+  "push": {
+    "vapidKeyFile": "/run/secrets/krisis-vapid",
+    "subject": "mailto:owner@example.org",
+    "proxy": "http://proxy.internal:3128",
+    "caFile": "/etc/ssl/proxy-ca.pem",
+    "allowedHosts": ["fcm.googleapis.com", "updates.push.services.mozilla.com",
+                     "*.push.apple.com", "*.notify.windows.com"]
+  },
   "askers": [
     { "name": "approvals", "tokenHash": "<sha-256 hex>",
       "approvalOrigin": "https://approvals.example.org" },
@@ -244,3 +263,78 @@ request that only asks can be edited on its way through the browser. A sign-in b
 their `sub`, which is how the first owner finds theirs. Each hash comes from its own
 `krisis new-token`, which prints a token and its hash; no two principals may share a token. Every
 asker may push documents.
+
+`push` is optional: without it, nothing is notified, and the page says so. See §9 for what it
+takes.
+
+## 9. Notifications
+
+The owner hears of what needs them on their phone: a question asked, an approval waiting, a
+document's reminder, and the day's documents kept in the notification shade until they are
+past. They are Web Push messages to the page installed as an app; there is no native app.
+
+**When.** Something becomes worth telling — a decision is asked, a document's reminder is due,
+the morning of a document's day comes — and is recorded once as a notice, with when it goes
+out. The owner's settings (on the page, under Notifications) say when:
+
+- per kind (questions, approvals, documents), and per source, or per source and kind, which
+  come first: **at once**, **in the digest**, or **never**;
+- the digest's times of day (none: every hour): what waits for it comes as one notification;
+- quiet hours, in the owner's time zone (a name from the tz database, summer time included):
+  what comes at once waits for their end, and a digest time within them is skipped;
+- an **urgent** question comes at once, whatever the digest and quiet hours say; "never" still
+  silences its source or kind, so an agent cannot get round a mute by calling everything urgent;
+- a document's reminder comes its own `remind` seconds before it starts, or the owner's lead
+  time for its kind (a ticket an hour, a meeting ten minutes, a booking or a form a day); a hold
+  never makes it late for what it is about: one that quiet hours would hold past the document's
+  start comes when it is due;
+- on the day a document is needed, from the morning (07:00 by default) or its start if earlier,
+  its notification stays (`requireInteraction`) until it is past; a tap opens it as its ticket.
+
+Each thing has one notification, tagged with its id, so a reminder replaces the morning's pin
+and an update replaces what it updates. A notice about something that closed or moved before
+it went out is dropped; a document moved to another time is reminded of anew. More than three
+decisions at once come as one, urgent ones apart. The page, when it is opened, takes down the
+notifications of what is no longer waiting, and the digest; the service worker takes down a
+document's when it shows another after the document is past.
+
+**Answering from a notification.** A question with up to three options carries them as buttons
+where the platform shows buttons (Chrome on Android shows two); the service worker posts the
+answer with the owner's session — or token, which the page shares with it — naming the revision
+the notification showed, so a question that changed meanwhile is not answered blind. If that
+does not work, the question opens on the page. Without buttons, a tap opens it.
+
+**Devices.** On the page, "Notify this device" asks the browser for permission and a push
+subscription under krisis's VAPID key, and sends it to the server with a name for the device;
+the page lists the devices notified, and any of them can be removed. A device whose push
+service answers 404 or 410 has unsubscribed and is forgotten. Signing out on a device stops
+notifying it, and lets go of the documents kept on it. On an iPhone or iPad, the page must be
+added to the home screen and opened from there before it can be notified (iOS 16.4 or later).
+
+**Messages.** Each message is encrypted for its device (RFC 8291: ECDH on P-256 with a fresh
+key, HKDF, one AES-128-GCM record of the `aes128gcm` coding, RFC 8188), padded to a multiple of
+128 bytes, and signed for the push service with a VAPID token (RFC 8292, ES256, valid 12 hours).
+All of it is krisis's own Lean, tested against the RFCs' examples (RFC 4231, 5869, 6979, 8188,
+8291); ECDSA nonces are deterministic (RFC 6979). The arithmetic is not constant-time: what that
+could leak is the VAPID key, by timing signatures that only krisis decides to make. A message
+says no more than its notification: a title, the first line of the body, a time and a place;
+the push service sees only its size. One that reaches no device for a reason that may pass is
+tried again for an hour.
+
+**What the operator configures.**
+
+- A VAPID key: `krisis new-vapid-key` prints a private key — put it, and only it, in the file
+  `push.vapidKeyFile` names, readable by krisis alone — and its public key. A PEM EC key from
+  `openssl ecparam -name prime256v1 -genkey -noout` works too. Never commit it. Replacing it
+  orphans every subscription: each device subscribes again when the page is next opened there.
+- `push.subject`: a `mailto:` or `https:` URL the push services can reach the operator at.
+- Outbound HTTPS from the server to the push services, through `curl`, in `Krisis.PushOut`
+  alone: `fcm.googleapis.com` (Chrome, Android), `updates.push.services.mozilla.com`
+  (Firefox), `*.push.apple.com` (Safari), `*.notify.windows.com` (Edge). Those are the
+  `allowedHosts` by default, and endpoints at any other host are refused, so a subscription
+  cannot make krisis post elsewhere. Through a proxy: `push.proxy` (as curl's `--proxy`; without
+  it curl still honours `https_proxy`), and `push.caFile` if the proxy intercepts TLS.
+- The tz database on the server (`/usr/share/zoneinfo`, or `TZDIR`), for the owner's time zone;
+  without it only `UTC` can be chosen.
+- `publicOrigin` over `https`: browsers grant push and service workers to secure origins only.
+

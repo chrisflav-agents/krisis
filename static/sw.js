@@ -51,7 +51,9 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin || event.request.method !== "GET") return;
   const path = url.pathname;
   if (path === "/api/upcoming") event.respondWith(upcoming(event));
-  else if (/^\/api\/upcoming\/[^/]+\/files\/[^/]+$/.test(path)) event.respondWith(file(event.request));
+  else if (/^\/api\/upcoming\/[^/]+\/files\/[^/]+$/.test(path)) {
+    event.respondWith(file(event.request));
+  }
   else if (!path.startsWith("/api/") && path !== "/login" && path !== "/callback") {
     event.respondWith(page(event.request));
   }

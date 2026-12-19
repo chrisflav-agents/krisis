@@ -973,7 +973,9 @@ def notificationApi (s : Suite) : IO Unit := do
     s.eq "and the sources to set apart" (json r "sources") (toJson #["travel"])
     s.eq "an asker is not notified"
       (statusOf (← call (.asker config.askers[0]!) .get "notifications")) 403
-    let device (endpoint : String) (p256dh : String := "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4") :=
+    let uaKey := "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcx" ++
+      "aOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+    let device (endpoint : String) (p256dh : String := uaKey) :=
       (Json.mkObj [("endpoint", endpoint), ("label", "Pixel, Chrome"),
         ("keys", Json.mkObj [("p256dh", p256dh), ("auth", "BTBZMqHH6r4Tts7J_aSIgg")])]).compress
     let fcm := "https://fcm.googleapis.com/fcm/send/dXJ1:APA91b"
