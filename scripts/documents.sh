@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Documents, end to end: krisis as built (`lake build`) on loopback, an agent pushing a ticket
+# with a wallet link and a PDF the way DESIGN.md shows it, and the owner finding it upcoming.
+# Prints one line per step and exits 1 if a step did not go as it should.
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+bin="$here/../.lake/build/bin/krisis"
+dir=$(mktemp -d)
+K=http://127.0.0.1:18099
+failed=0
+trap 'kill "$pid" 2>/dev/null; rm -rf "$dir"' EXIT
+
+hash() { printf %s "$1" | sha256sum | cut -d' ' -f1; }
+cat > "$dir/c.json" <<JSON
+{"port": 18099, "dbPath": "$dir/k.db", "staticDir": "$here/../static",
+ "ownerTokenHash": "$(hash owner-token)",
+ "askers": [{"name": "travel", "tokenHash": "$(hash travel-token)"},
+            {"name": "mail", "tokenHash": "$(hash mail-token)"}]}
+JSON
+"$bin" serve --config "$dir/c.json" 2> "$dir/log" &
+pid=$!
+sleep 1.5
+
+expect() {  # $1: step, $2: wanted, $3: got
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: wanted $2, got $3"; failed=1; fi
+}
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+printf '%%PDF-1.4\n%% a ticket\n' > "$dir/ticket.pdf"
+TOKEN=travel-token
+
+# As in DESIGN.md.
+starts=$(( $(date +%s) + 3 * 3600 ))
+expect "the agent pushes a ticket" 200 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d @- <<JSON
+{"kind": "ticket", "title": "ICE 597 Bonn → München", "starts": $starts,
+ "ends": $(( starts + 4 * 3600 )), "place": "Bonn Hbf, platform 2",
+ "note": "Coach 7, seat 45. Booking code Q7XK2P.", "origin": "mail:<4711@bahn.de>",
+ "links": [{"kind": "wallet", "url": "https://pay.google.com/gp/v/save/eyJhbGciOiJSUzI1NiJ9"}],
+ "remind": [3600]}
+JSON
+)"
+expect "and its PDF" 200 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21/files/ticket.pdf" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/pdf' \
+  --data-binary @"$dir/ticket.pdf")"
+expect "HTML called a PDF" 400 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21/files/x.pdf" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/pdf' --data-binary '<html>')"
+head -c $(( 10 * 1024 * 1024 + 1 )) /dev/zero > "$dir/big"
+expect "a file too large" 413 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21/files/big.pdf" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/pdf' --data-binary @"$dir/big")"
+
+up=$(curl -s -H 'Authorization: Bearer owner-token' "$K/api/upcoming")
+expect "the owner sees it upcoming" 'ICE 597 Bonn → München' \
+  "$(printf %s "$up" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["upcoming"][0]["title"])')"
+expect "with the wallet link" 'https://pay.google.com/gp/v/save/eyJhbGciOiJSUzI1NiJ9' \
+  "$(printf %s "$up" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["upcoming"][0]["links"][0]["url"])')"
+file=$(printf %s "$up" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["upcoming"][0]["files"][0]["url"])')
+curl -s -D "$dir/h" -o "$dir/got.pdf" -H 'Authorization: Bearer owner-token' "$K$file"
+expect "and opens the PDF" "" "$(cmp "$dir/ticket.pdf" "$dir/got.pdf" 2>&1)"
+expect "as a PDF" 1 "$(grep -ci '^content-type: application/pdf' "$dir/h")"
+
+expect "another agent cannot read it" 404 "$(code -H 'Authorization: Bearer mail-token' \
+  "$K/api/documents/db-ice597-2026-12-21")"
+expect "nor open the file" 403 "$(code -H 'Authorization: Bearer mail-token' "$K$file")"
+expect "nor withdraw it" 404 "$(code -X DELETE -H 'Authorization: Bearer mail-token' \
+  "$K/api/documents/db-ice597-2026-12-21")"
+expect "its agent withdraws it" 200 "$(code -X DELETE -H "Authorization: Bearer $TOKEN" \
+  "$K/api/documents/db-ice597-2026-12-21")"
+expect "and it is gone" '[]' "$(curl -s -H 'Authorization: Bearer owner-token' "$K/api/upcoming" |
+  python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["upcoming"]))')"
+
+exit "$failed"

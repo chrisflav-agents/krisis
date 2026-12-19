@@ -23,6 +23,10 @@
     <p id="error" class="error" role="alert" hidden></p>
     <p id="empty" hidden>Nothing waits for a decision.</p>
     <ol id="list"></ol>
+    <section id="upcoming" aria-labelledby="upcoming-title" hidden>
+      <h2 id="upcoming-title">Upcoming</h2>
+      <div id="groups"></div>
+    </section>
   </main>
   <template id="item">
     <li class="decision">
@@ -42,6 +46,28 @@
           <textarea class="text" rows="3" maxlength="10000" hidden></textarea>
           <button type="submit">Answer</button>
         </form>
+      </details>
+    </li>
+  </template>
+  <template id="group">
+    <section class="group">
+      <h3></h3>
+      <ol></ol>
+    </section>
+  </template>
+  <template id="document">
+    <li class="document">
+      <div class="head">
+        <span class="kind"></span>
+        <span class="title"></span>
+      </div>
+      <p class="meta when"></p>
+      <p class="meta place" hidden></p>
+      <div class="actions"></div>
+      <details class="more" hidden>
+        <summary>Details</summary>
+        <p class="body note"></p>
+        <p class="meta from"></p>
       </details>
     </li>
   </template>
