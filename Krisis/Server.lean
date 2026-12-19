@@ -3,6 +3,7 @@ import Std.Sync.Mutex
 import Krisis.Config
 import Krisis.Crypto
 import Krisis.Db
+import Krisis.Notifier
 import Krisis.Oidc
 
 /-!
@@ -11,7 +12,8 @@ import Krisis.Oidc
 Two kinds of principal:
 
 - **the owner**, signed in through the identity provider (a session cookie) or by bearer token:
-  reads what is waiting and answers questions, and reads what is upcoming;
+  reads what is waiting and answers questions, and reads what is upcoming; subscribes devices
+  to push messages and says what they are told of;
 - **an asker**, by name and bearer token: asks, reads and withdraws its own decisions, reports
   them resolved, and reports the set it still has open; pushes, updates and withdraws the
   documents the owner will need, and their files. Every asker route names an `external_id`, and
@@ -30,6 +32,8 @@ structure AppContext where
   db : Std.Mutex Db.Conn
   /-- The provider's endpoints, once discovered. -/
   endpoints : Std.Mutex (Option Oidc.Endpoints)
+  /-- Push messages to the owner's devices, when configured. -/
+  push : Option PushOut.Sender := none
 
 def AppContext.withDb (ctx : AppContext) (act : Db.Conn → IO α) : IO α :=
   ctx.db.atomically do act (← get)
@@ -262,8 +266,86 @@ def answer (ctx : AppContext) (id : String) (r : Req) : ApiM ApiResponse := do
       else "the answer is one of the options"))
   outcome (← ctx.dbM (Db.apply · id .answer (← liftIO nowSeconds) text revision))
 
+/-! ## Notifications, for the owner -/
+
+/-- A device's id in the API: the SHA-256 of its endpoint, which is the device's secret. -/
+def deviceId (endpoint : String) : String := Crypto.sha256Hex endpoint
+
+def notificationsJson (ctx : AppContext) : ApiM Json := do
+  let s ← ctx.dbM Db.notificationSettings
+  let devices ← ctx.dbM Db.devices
+  pure (Json.mkObj [
+    ("push", ctx.push.isSome),
+    ("public_key", toJson (ctx.push.map (Encoding.base64url ·.publicKey))),
+    ("settings", s.toJson),
+    ("devices", Json.arr (devices.map fun d => Json.mkObj [("id", deviceId d.endpoint),
+      ("label", d.label), ("created_at", d.createdAt.toInt)])),
+    ("sources", toJson (ctx.config.askers.map (·.name)))])
+
+def putSettings (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
+  let s ← match Notify.Settings.ofJson (← parseJson r.body) with
+    | .ok s => pure s
+    | .error e => fail (.badRequest e)
+  if let .error e ← liftIO (Notifier.zoneOf s.timeZone).toBaseIO then
+    fail (.badRequest s!"no time zone {s.timeZone} here: {e}")
+  ctx.dbM (Db.setNotificationSettings · s)
+  ok (← notificationsJson ctx)
+
+def maxLabel : Nat := 60
+
+/-- A device the page subscribed: the subscription as the browser gives it (`endpoint`,
+    `keys.p256dh`, `keys.auth`), and what the owner calls the device. -/
+def subscribeDevice (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
+  let some sender := ctx.push | fail (.notFound "push messages are not configured")
+  let j ← parseJson r.body
+  let field (k : String) : Except String String := j.getObjValAs? String k
+  let key (k : String) : Except String String := (j.getObjValD "keys").getObjValAs? String k
+  let (.ok endpoint, .ok p256dh, .ok auth) := (field "endpoint", key "p256dh", key "auth")
+    | fail (.badRequest "a subscription has 'endpoint' and 'keys' with 'p256dh' and 'auth'")
+  let label := ((field "label").toOption.getD "").trimAscii.toString
+  let label := if label.isEmpty then "a device" else label
+  if label.length > maxLabel || !plainLine label then
+    fail (.badRequest s!"a device's label is one line, up to {maxLabel} characters")
+  if !sender.allows endpoint then
+    fail (.badRequest "the endpoint is not at a push service krisis posts to")
+  if ((Encoding.unbase64url p256dh).bind P256.decodePoint).isNone then
+    fail (.badRequest "'keys.p256dh' is a P-256 public key, in base64url")
+  if (Encoding.unbase64url auth).map (·.size) != some 16 then
+    fail (.badRequest "'keys.auth' is 16 bytes, in base64url")
+  let added ← ctx.dbM (Db.subscribe · { endpoint, p256dh, auth, label
+                                        createdAt := Int64.ofInt (← liftIO nowSeconds) })
+  if !added then fail (.tooMany s!"at most {Db.maxDevices} devices are subscribed")
+  ok (Json.mkObj [("id", deviceId endpoint), ("label", label)])
+
+def unsubscribeDevice (ctx : AppContext) (id : String) : ApiM ApiResponse := do
+  let devices ← ctx.dbM Db.devices
+  let some d := devices.find? (deviceId ·.endpoint == id) | fail (.notFound "no such device")
+  ctx.dbM (Db.unsubscribe · d.endpoint)
+  ok (Json.mkObj [("removed", id)])
+
+/-- A message to every device, to see that they get one. -/
+def testMessage (ctx : AppContext) : ApiM ApiResponse := do
+  let some sender := ctx.push | fail (.notFound "push messages are not configured")
+  let now ← liftIO nowSeconds
+  let m : Notify.Message := { tag := "test", title := "krisis", url := "/#settings"
+                              body := "Notifications reach this device.", timestamp := now
+                              ttl := 600 }
+  let (_, report) ← liftIO (Notifier.deliver ctx.db sender m now)
+  ok (Json.mkObj [("devices", Json.arr (report.map fun (label, result) =>
+    Json.mkObj [("label", label), ("result", result)]))])
+
+def notificationRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
+  match r.method, r.segments with
+  | .get, ["notifications"] => ok (← notificationsJson ctx)
+  | .put, ["notifications", "settings"] => putSettings ctx r
+  | .put, ["notifications", "devices"] => subscribeDevice ctx r
+  | .delete, ["notifications", "devices", id] => unsubscribeDevice ctx id
+  | .post, ["notifications", "test"] => testMessage ctx
+  | _, _ => fail (.notFound "no such endpoint")
+
 def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   match r.method, r.segments with
+  | _, "notifications" :: _ => notificationRoutes ctx r
   | .get, ["decisions"] => ok (decisions (← ctx.dbM (Db.waiting · (← liftIO nowSeconds))))
   | .get, ["decisions", id] =>
     let _ ← ctx.dbM (Db.expireDue · (← liftIO nowSeconds))
@@ -295,6 +377,7 @@ def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := 
   | .owner _, _, "documents" :: _ => fail (.forbidden "only an agent pushes documents")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
   | .asker _, _, "upcoming" :: _ => fail (.forbidden "only the owner reads what is upcoming")
+  | .asker _, _, "notifications" :: _ => fail (.forbidden "only the owner is notified")
   | .owner _, _, _ => ownerRoutes ctx r
   | .asker a, _, _ => askerRoutes ctx a r
 
@@ -429,12 +512,21 @@ def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
 def staticFile : List String → String
   | ["app.js"] => "app.js"
   | ["style.css"] => "style.css"
+  | ["sw.js"] => "sw.js"
+  | ["manifest.webmanifest"] => "manifest.webmanifest"
+  | ["icon-192.png"] => "icon-192.png"
+  | ["icon-512.png"] => "icon-512.png"
+  | ["icon-maskable-512.png"] => "icon-maskable-512.png"
+  | ["apple-touch-icon.png"] => "apple-touch-icon.png"
+  | ["badge-96.png"] => "badge-96.png"
   | _ => "index.html"
 
 def contentTypeOf (name : String) : String :=
   if name.endsWith ".html" then "text/html; charset=utf-8"
   else if name.endsWith ".js" then "text/javascript; charset=utf-8"
   else if name.endsWith ".css" then "text/css; charset=utf-8"
+  else if name.endsWith ".webmanifest" then "application/manifest+json"
+  else if name.endsWith ".png" then "image/png"
   else "application/octet-stream"
 
 /-- The page loads nothing from anywhere else, runs no inline script, posts no form anywhere,

@@ -2,10 +2,11 @@ import Krisis
 
 open Krisis Std.Async
 
-def usage : String := "usage: krisis [serve | new-token] [--config PATH]
+def usage : String := "usage: krisis [serve | new-token | new-vapid-key] [--config PATH]
 
-  serve       run the server (default)
-  new-token   print a new token, and the hash that goes in the configuration"
+  serve          run the server (default)
+  new-token      print a new token, and the hash that goes in the configuration
+  new-vapid-key  print a new key for push messages: the private key goes in push.vapidKeyFile"
 
 def flag (args : List String) (name : String) : Option String :=
   match args.dropWhile (· != name) with
@@ -20,8 +21,14 @@ def loadConfig (args : List String) : IO Config := do
 
 def serve (config : Config) : IO Unit := do
   let db ← Db.connect config.dbPath
+  let push ← config.push.mapM fun c => do
+    try PushOut.Sender.load c catch e =>
+      IO.eprintln s!"configuration error: push: {e}"
+      IO.Process.exit 1
   let ctx : Server.AppContext := { config, db := ← Std.Mutex.new db
-                                   endpoints := ← Std.Mutex.new none }
+                                   endpoints := ← Std.Mutex.new none, push }
+  let _ ← IO.asTask (Notifier.run ctx.db push) .dedicated
+  if push.isNone then log "main" "push messages are not configured: no notifications"
   let signIn := match config.oidc with
     | some c => s!", sign-in through {c.issuer}"
     | none => ""
@@ -40,5 +47,11 @@ def main (args : List String) : IO UInt32 := do
     let token := "krs_" ++ hexOf (← IO.getRandomBytes 32)
     IO.println s!"token      {token}"
     IO.println s!"tokenHash  {Crypto.sha256Hex token}"
+    return 0
+  | ["new-vapid-key"] =>
+    let d ← P256.newPrivate
+    let some pub := P256.publicKey d | return 1
+    IO.println s!"private  {Encoding.base64url (P256.toBytes d)}"
+    IO.println s!"public   {Encoding.base64url (P256.encodePoint pub)}"
     return 0
   | _ => IO.eprintln usage; return 2
