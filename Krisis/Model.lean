@@ -78,6 +78,22 @@ def Status.step (kind : Kind) : Status → Event → Option Status
   | .answered, .resolve => some .resolved
   | _, _ => none
 
+/-- How soon the owner should hear of a decision. An urgent one is notified at once, whatever
+    the owner's digest and quiet hours say; only muting its source or kind silences it. -/
+inductive Urgency where
+  | normal
+  | urgent
+  deriving BEq, Repr, Inhabited
+
+def Urgency.name : Urgency → String
+  | .normal => "normal"
+  | .urgent => "urgent"
+
+def Urgency.ofName? : String → Option Urgency
+  | "normal" => some .normal
+  | "urgent" => some .urgent
+  | _ => none
+
 /-- What an asker says about a decision when it asks, or asks again. -/
 structure Asked where
   kind : Kind
@@ -87,6 +103,7 @@ structure Asked where
   link : Option String := none
   due : Option Int := none
   expires : Option Int := none
+  urgency : Urgency := .normal
   deriving BEq, Repr, Inhabited
 
 structure Decision where
@@ -165,8 +182,8 @@ def Asked.validate (a : Asked) : Except String Asked := do
   pure a
 
 /-- Whether two askings say the same thing. Only what the owner reads and answers counts: a
-    changed `due` or `expires` moves the decision in the list without making an answer to it
-    stale. -/
+    changed `due`, `expires` or `urgency` moves the decision in the list without making an
+    answer to it stale. -/
 def Asked.sameContent (a b : Asked) : Bool :=
   a.kind == b.kind && a.title == b.title && a.body == b.body && a.options == b.options &&
     a.link == b.link
@@ -189,7 +206,14 @@ def Asked.ofJson (j : Json) : Except String Asked := do
   let link : Option String ← optField j "link"
   let due : Option Int ← optField j "due"
   let expires : Option Int ← optField j "expires"
-  pure { kind, title, body := body.getD "", options := options.getD #[], link, due, expires }
+  let urgency : Option String ← optField j "urgency"
+  let urgency ← match urgency with
+    | none => pure .normal
+    | some u => match Urgency.ofName? u with
+      | some u => pure u
+      | none => throw "'urgency' is normal or urgent"
+  pure { kind, title, body := body.getD "", options := options.getD #[], link, due, expires,
+         urgency }
 
 def Decision.toJson (d : Decision) : Json :=
   Json.mkObj [
@@ -197,7 +221,7 @@ def Decision.toJson (d : Decision) : Json :=
     ("kind", d.asked.kind.name), ("title", d.asked.title), ("body", d.asked.body),
     ("options", Lean.toJson d.asked.options), ("link", Lean.toJson d.asked.link),
     ("due", Lean.toJson d.asked.due), ("expires", Lean.toJson d.asked.expires),
-    ("revision", d.revision), ("status", d.status.name), ("answer", Lean.toJson d.answer),
+    ("urgency", d.asked.urgency.name), ("revision", d.revision), ("status", d.status.name), ("answer", Lean.toJson d.answer),
     ("asked_at", d.askedAt), ("updated_at", d.updatedAt)]
 
 end Krisis

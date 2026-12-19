@@ -91,6 +91,20 @@ def validOrigin (o : String) : Bool :=
   let rest := ((o.splitOn "://").drop 1).headD ""
   secureUrl o && !rest.isEmpty && !rest.any (fun c => c == '/' || c == '?' || c == '#' || c == '@')
 
+/-- Push messages to the owner's devices (`Krisis.PushOut`). -/
+structure PushConfig where
+  /-- A file holding the VAPID private key: base64url (`krisis new-vapid-key`) or PEM. -/
+  vapidKeyFile : String
+  /-- Who the push services contact about krisis's messages: `mailto:…` or `https://…`. -/
+  subject : String
+  /-- An HTTP proxy the messages go through, as curl takes it (`http://proxy:3128`). -/
+  proxy : Option String := none
+  /-- A CA certificate file for TLS through that proxy, if it intercepts. -/
+  caFile : Option String := none
+  /-- The hosts a device's endpoint may be at: a host, or `*.domain` for any under it. -/
+  allowedHosts : Option (Array String) := none
+  deriving FromJson, Inhabited
+
 structure Config where
   host : String := "127.0.0.1"
   port : UInt16 := 8095
@@ -104,6 +118,7 @@ structure Config where
   /-- The owner by signing in. -/
   oidc : Option OidcConfig := none
   askers : Array Asker := #[]
+  push : Option PushConfig := none
   deriving Inhabited
 
 def Config.ofJson (j : Json) : Except String Config := do
@@ -145,6 +160,16 @@ def Config.ofJson (j : Json) : Except String Config := do
     throw "two askers share a name"
   if hashes.any (fun h => (hashes.filter (· == h)).size > 1 || some h == owner) then
     throw "two principals share a token"
+  let push : Option PushConfig ← optField j "push"
+  if let some c := push then
+    if !(c.subject.startsWith "mailto:" || c.subject.startsWith "https://") ||
+        c.subject.any (fun (ch : Char) => ch.toNat ≤ 0x20) then
+      throw "'push.subject' is a mailto: or https: URL, whom push services contact"
+    if c.vapidKeyFile.isEmpty then throw "'push.vapidKeyFile' names the VAPID key's file"
+    if let some hs := c.allowedHosts then
+      if hs.any (fun (h : String) => h.isEmpty || (h.drop 1).contains '*' ||
+          h.any (fun (ch : Char) => !(ch.isAlphanum || ch == '.' || ch == '-' || ch == '*'))) then
+        throw "'push.allowedHosts' are host names, or *.domain"
   let host : Option String ← optField j "host"
   let dbPath : Option String ← optField j "dbPath"
   let staticDir : Option String ← optField j "staticDir"
@@ -154,7 +179,7 @@ def Config.ofJson (j : Json) : Except String Config := do
     dbPath := dbPath.getD "krisis.db"
     staticDir := staticDir.getD "static"
     publicOrigin, ownerTokenHash := owner, oidc
-    askers }
+    askers, push }
 
 def Config.load (path : System.FilePath) : IO Config := do
   let text ← IO.FS.readFile path

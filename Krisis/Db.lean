@@ -1,5 +1,5 @@
 import SQLite
-import Krisis.Document
+import Krisis.Notify
 import Krisis.Util
 
 /-!
@@ -36,6 +36,7 @@ def schemaSql : String := "
     answer TEXT,
     asked_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    urgency TEXT NOT NULL DEFAULT 'normal',
     UNIQUE (source, external_id)
   );
   CREATE INDEX IF NOT EXISTS decision_waiting ON decision (status, due, asked_at);
@@ -77,15 +78,48 @@ def schemaSql : String := "
     sub TEXT NOT NULL,
     expires INTEGER NOT NULL
   );
+  -- The owner's devices, as their browsers subscribed them to push messages.
+  CREATE TABLE IF NOT EXISTS push_subscription (
+    endpoint TEXT PRIMARY KEY,
+    -- base64url, as the browser gives them.
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  -- The owner's settings, one JSON document each: `notifications`.
+  CREATE TABLE IF NOT EXISTS setting (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  -- What the owner is told of, once each (`Notify.Notice`): when it goes out, and whether it
+  -- has. `deliver_at` NULL is never (muted).
+  CREATE TABLE IF NOT EXISTS notice (
+    key TEXT PRIMARY KEY,
+    ref TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    deliver_at INTEGER,
+    digest INTEGER NOT NULL,
+    sent_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS notice_pending ON notice (sent_at, deliver_at);
 "
 
-def schemaVersion : Nat := 2
+def schemaVersion : Nat := 3
+
+/-- What a database of an earlier version lacks: `CREATE TABLE IF NOT EXISTS` adds tables, not
+    columns. -/
+def migrate (db : Conn) : IO Unit := do
+  let cols ← (← db query!"SELECT name FROM pragma_table_info('decision')" as String).toArray
+  if !cols.contains "urgency" then
+    db.exec "ALTER TABLE decision ADD COLUMN urgency TEXT NOT NULL DEFAULT 'normal'"
 
 def connect (path : System.FilePath) : IO Conn := do
   let db ← SQLite.openWith path .readWriteCreate (busyTimeoutMs := 10000)
   db.exec "PRAGMA journal_mode = WAL"
   db.exec "PRAGMA secure_delete = ON"
   db.exec schemaSql
+  migrate db
   db.exec s!"PRAGMA user_version = {schemaVersion}"
   pure db
 
@@ -117,6 +151,7 @@ private structure Row where
   answer : Option String
   askedAt : Int64
   updatedAt : Int64
+  urgency : String
 deriving SQLite.Row, Inhabited
 
 private def Row.toDecision (r : Row) : IO Decision := do
@@ -127,23 +162,20 @@ private def Row.toDecision (r : Row) : IO Decision := do
   return {
     id := r.id, source := r.source, externalId := r.externalId
     asked := { kind, title := r.title, body := r.body, options, link := r.link
-               due := r.due.map (·.toInt), expires := r.expires.map (·.toInt) }
+               due := r.due.map (·.toInt), expires := r.expires.map (·.toInt)
+               urgency := (Urgency.ofName? r.urgency).getD .normal }
     revision := r.revision.toInt.toNat, status, answer := r.answer
     askedAt := r.askedAt.toInt, updatedAt := r.updatedAt.toInt }
 
-private def columns : String :=
-  "id, source, external_id, kind, title, body, options, link, due, expires, revision, status, \
-   answer, asked_at, updated_at"
-
 def get? (db : Conn) (id : String) : IO (Option Decision) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, body, options, link, due,
-    expires, revision, status, answer, asked_at, updated_at FROM decision WHERE id = {id}"
+    expires, revision, status, answer, asked_at, updated_at, urgency FROM decision WHERE id = {id}"
     as Row).toArray
   rows[0]?.mapM Row.toDecision
 
 def find? (db : Conn) (source externalId : String) : IO (Option Decision) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, body, options, link, due,
-    expires, revision, status, answer, asked_at, updated_at FROM decision
+    expires, revision, status, answer, asked_at, updated_at, urgency FROM decision
     WHERE source = {source} AND external_id = {externalId}" as Row).toArray
   rows[0]?.mapM Row.toDecision
 
@@ -189,9 +221,10 @@ def ask (db : Conn) (source externalId : String) (a : Asked) (now : Int) : IO As
       if n[0]!.toInt ≥ maxOpenPerSource then return .full
       let id ← randomId
       db exec!"INSERT INTO decision (id, source, external_id, kind, title, body, options, link,
-          due, expires, revision, status, answer, asked_at, updated_at)
+          due, expires, revision, status, answer, asked_at, updated_at, urgency)
         VALUES ({id}, {source}, {externalId}, {a.kind.name}, {a.title}, {a.body}, {options},
-          {a.link}, {a.due.map i64}, {a.expires.map i64}, 1, 'open', NULL, {i64 now}, {i64 now})"
+          {a.link}, {a.due.map i64}, {a.expires.map i64}, 1, 'open', NULL, {i64 now}, {i64 now},
+          {a.urgency.name})"
       pure (.ok { id, source, externalId, asked := a, revision := 1, status := .open
                   askedAt := now, updatedAt := now })
     | some d =>
@@ -200,7 +233,7 @@ def ask (db : Conn) (source externalId : String) (a : Asked) (now : Int) : IO As
       let revision := if d.asked.sameContent a then d.revision else d.revision + 1
       db exec!"UPDATE decision SET title = {a.title}, body = {a.body}, options = {options},
           link = {a.link}, due = {a.due.map i64}, expires = {a.expires.map i64},
-          revision = {i64 revision}, updated_at = {i64 now}
+          urgency = {a.urgency.name}, revision = {i64 revision}, updated_at = {i64 now}
         WHERE id = {d.id} AND status = 'open'"
       pure (.ok { d with asked := a, revision, updatedAt := now })
 
@@ -228,7 +261,7 @@ def apply (db : Conn) (id : String) (event : Event) (now : Int)
 def waiting (db : Conn) (now : Int) : IO (Array Decision) := do
   let _ ← expireDue db now
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, body, options, link, due,
-    expires, revision, status, answer, asked_at, updated_at FROM decision
+    expires, revision, status, answer, asked_at, updated_at, urgency FROM decision
     WHERE status = 'open' ORDER BY due IS NULL, due, asked_at" as Row).toArray
   rows.mapM Row.toDecision
 
@@ -237,7 +270,7 @@ def ofSource (db : Conn) (source : String) (now : Int) (limit : Nat := 200) :
     IO (Array Decision) := do
   let _ ← expireDue db now
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, body, options, link, due,
-    expires, revision, status, answer, asked_at, updated_at FROM decision
+    expires, revision, status, answer, asked_at, updated_at, urgency FROM decision
     WHERE source = {source} ORDER BY asked_at DESC, rowid DESC LIMIT {Int64.ofNat limit}"
     as Row).toArray
   rows.mapM Row.toDecision
@@ -472,5 +505,87 @@ def sessionOwner? (db : Conn) (hash : String) (now : Int) : IO (Option String) :
 
 def endSession (db : Conn) (hash : String) : IO Unit := do
   db exec!"DELETE FROM session WHERE hash = {hash}"
+
+/-! ## Notifications -/
+
+def notificationSettings (db : Conn) : IO Notify.Settings := do
+  let rows ← (← db query!"SELECT value FROM setting WHERE name = 'notifications'"
+    as String).toArray
+  match rows[0]? with
+  | none => pure {}
+  | some v => IO.ofExcept (Json.parse v >>= Notify.Settings.ofJson)
+
+def setNotificationSettings (db : Conn) (s : Notify.Settings) : IO Unit := do
+  let v := s.toJson.compress
+  db exec!"INSERT INTO setting (name, value) VALUES ('notifications', {v})
+    ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+
+/-- A device's subscription, as stored. -/
+structure Device where
+  endpoint : String
+  p256dh : String
+  auth : String
+  label : String
+  createdAt : Int64
+deriving SQLite.Row, Inhabited
+
+/-- The most devices the owner subscribes. -/
+def maxDevices : Nat := 20
+
+def devices (db : Conn) : IO (Array Device) := do
+  (← db query!"SELECT endpoint, p256dh, auth, label, created_at FROM push_subscription
+    ORDER BY created_at" as Device).toArray
+
+/-- Subscribe a device, or take its new keys; false if there are `maxDevices` already. -/
+def subscribe (db : Conn) (d : Device) : IO Bool := withTransaction db do
+  let n ← (← db query!"SELECT count(*) FROM push_subscription WHERE endpoint != {d.endpoint}"
+    as Int64).toArray
+  if n[0]!.toInt ≥ maxDevices then return false
+  db exec!"INSERT INTO push_subscription (endpoint, p256dh, auth, label, created_at)
+    VALUES ({d.endpoint}, {d.p256dh}, {d.auth}, {d.label}, {d.createdAt})
+    ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth,
+      label = excluded.label"
+  return true
+
+def unsubscribe (db : Conn) (endpoint : String) : IO Unit :=
+  db exec!"DELETE FROM push_subscription WHERE endpoint = {endpoint}"
+
+/-- The keys of notices already known, among these. -/
+def knownNotices (db : Conn) (keys : Array String) : IO (Array String) := do
+  let mut known := #[]
+  for k in keys do
+    let rows ← (← db query!"SELECT key FROM notice WHERE key = {k}" as String).toArray
+    if !rows.isEmpty then known := known.push k
+  return known
+
+/-- Record a notice: to go out at `deliverAt` (in a digest or not), or, muted, never. -/
+def addNotice (db : Conn) (n : Notify.Notice) (deliver : Option (Int × Bool)) (now : Int) :
+    IO Unit := do
+  match deliver with
+  | some (at_, digest) =>
+    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at)
+      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, {i64 at_}, {if digest then 1 else 0}, NULL)"
+  | none =>
+    db exec!"INSERT OR IGNORE INTO notice (key, ref, due_at, deliver_at, digest, sent_at)
+      VALUES ({n.key}, {n.ref}, {i64 n.dueAt}, NULL, 0, {i64 now})"
+
+/-- The notices due by `now` and not yet sent: key, what it is about, whether for a digest, and
+    when it was to go out. -/
+def dueNotices (db : Conn) (now : Int) : IO (Array (String × String × Bool × Int)) := do
+  let rows ← (← db query!"SELECT key, ref, digest, deliver_at FROM notice
+    WHERE sent_at IS NULL AND deliver_at <= {i64 now} ORDER BY deliver_at, key"
+    as (String × String × Int64 × Int64)).toArray
+  pure (rows.map fun (k, r, d, a) => (k, r, d != 0, a.toInt))
+
+def markSent (db : Conn) (keys : Array String) (now : Int) : IO Unit := do
+  for k in keys do
+    db exec!"UPDATE notice SET sent_at = {i64 now} WHERE key = {k}"
+
+/-- Forget notices of what is long closed or past: an open decision's or a shown document's are
+    kept, so that it is not told of again. -/
+def forgetNotices (db : Conn) (now : Int) : IO Unit :=
+  db exec!"DELETE FROM notice WHERE sent_at IS NOT NULL AND sent_at < {i64 (now - 30 * 86400)}
+    AND ref NOT IN (SELECT id FROM decision WHERE status = 'open')
+    AND ref NOT IN (SELECT id FROM document WHERE status = 'active' AND hide_at > {i64 now})"
 
 end Krisis.Db
