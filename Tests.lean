@@ -524,6 +524,16 @@ def documentApi (s : Suite) : IO Unit := do
     s.eq "and opens the PDF" (statusOf r, r.file.map (·.1), r.file.map (·.2.toList))
       (200, some "application/pdf", some pdf.toList)
     s.eq "by its name" r.headers [("Content-Disposition", "inline; filename=\"ticket.pdf\"")]
+    s.eq "a PDF opens in the browser's viewer, which a CSP sandbox turns off"
+      (Server.fileHeaders "application/pdf")
+      [("Content-Type", "application/pdf"), ("Cache-Control", "private, no-store"),
+       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+       ("Referrer-Policy", "no-referrer")]
+    s.eq "any other file is sandboxed" (Server.fileHeaders "image/png")
+      [("Content-Type", "image/png"), ("Cache-Control", "private, no-store"),
+       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+       ("Content-Security-Policy", "sandbox; default-src 'none'"),
+       ("Referrer-Policy", "no-referrer")]
     s.eq "no other file" (statusOf (← call owner .get s!"upcoming/{id}/files/other.pdf")) 404
 
     -- Agents do not see or touch each other's.

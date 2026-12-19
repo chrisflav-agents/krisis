@@ -77,9 +77,11 @@ each checked by its first bytes, served as exactly that type and never as a page
 An agent has at most 50 documents on the list, 5 files of 10 MiB each to a document, and
 200 MiB of files over all its documents. A new document must not be past already, and one moved
 back onto the list must find a place there, so moving documents into the past and back does not
-get round the 50; files go only onto documents on the list. A file is served with
+get round the 50; files go only onto documents on the list. An image or pass is served with
 `Content-Security-Policy: sandbox; default-src 'none'`, so even one that slipped through runs
-nothing and loads nothing.
+nothing and loads nothing. A PDF is served without it, because browsers show PDFs with a
+built-in viewer that the sandbox turns off; it still goes out as exactly `application/pdf` after
+its first bytes are checked, with `nosniff`, never in a frame, and without a referrer.
 
 An approval is shown with krisis's own words about a security key, so it is the one thing that
 must not come from just anyone: an asker lists approvals only if the configuration gives it an

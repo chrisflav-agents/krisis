@@ -312,17 +312,23 @@ def runApi (ctx : AppContext) (p : Principal) (r : Req) : IO ApiResponse := do
 def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
-/-- A file is sent as exactly what it was checked to be, and opened in place where the browser
-    can; it runs nothing of krisis's. -/
+/-- The headers a file of `type` is sent with: exactly the type it was checked to be, opened in
+    place where the browser can, running nothing of krisis's. A PDF is not sandboxed: browsers
+    show it with a built-in viewer that a CSP sandbox turns off, and a phone opening a ticket is
+    what it is for. -/
+def fileHeaders (type : String) : List (String × String) :=
+  [("Content-Type", type),
+   ("Cache-Control", "private, no-store"),
+   ("X-Content-Type-Options", "nosniff"),
+   ("X-Frame-Options", "DENY")] ++
+  (if type == "application/pdf" then []
+   else [("Content-Security-Policy", "sandbox; default-src 'none'")]) ++
+  [("Referrer-Policy", "no-referrer")]
+
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
   if let some (type, bytes) := r.file then
-    (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status)
-      |>.header! "Content-Type" type
-      |>.header! "Cache-Control" "private, no-store"
-      |>.header! "X-Content-Type-Options" "nosniff"
-      |>.header! "X-Frame-Options" "DENY"
-      |>.header! "Content-Security-Policy" "sandbox; default-src 'none'"
-      |>.header! "Referrer-Policy" "no-referrer").fromBytes bytes
+    ((r.headers ++ fileHeaders type).foldl (fun b (k, v) => b.header! k v)
+      (Response.withStatus r.status)).fromBytes bytes
   else
   (r.headers.foldl (fun b (k, v) => b.header! k v) (Response.withStatus r.status
     |>.header! "Cache-Control" "no-store"
