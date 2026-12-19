@@ -1,8 +1,9 @@
 /-!
-# SHA-256
+# SHA-256, HMAC and HKDF
 
 A small, self-contained SHA-256 over `ByteArray`: krisis keeps only hashes of the tokens it
-accepts.
+accepts. HMAC-SHA-256 (RFC 2104) and HKDF (RFC 5869) on top of it derive the keys of a push
+message (`Krisis.WebPush`) and the nonces of a VAPID signature (`Krisis.P256`).
 -/
 
 namespace Krisis.Crypto
@@ -113,5 +114,37 @@ def unhex (s : String) : ByteArray := Id.run do
 
 /-- Hex-encoded SHA-256 digest of a string (UTF-8). -/
 def sha256Hex (s : String) : String := toHex (sha256 s.toUTF8)
+
+/-- HMAC-SHA-256 (RFC 2104): a key longer than a block is hashed first, a shorter one padded
+    with zeros. -/
+def hmacSha256 (key msg : ByteArray) : ByteArray := Id.run do
+  let key := if key.size > 64 then sha256 key else key
+  let key := key ++ ByteArray.mk (Array.replicate (64 - key.size) 0)
+  let mut ipad := ByteArray.emptyWithCapacity 64
+  let mut opad := ByteArray.emptyWithCapacity 64
+  for b in key do
+    ipad := ipad.push (b ^^^ 0x36)
+    opad := opad.push (b ^^^ 0x5c)
+  return sha256 (opad ++ sha256 (ipad ++ msg))
+
+/-- HKDF-Extract (RFC 5869 §2.2). -/
+def hkdfExtract (salt ikm : ByteArray) : ByteArray := hmacSha256 salt ikm
+
+/-- HKDF-Expand (RFC 5869 §2.3): `length` bytes of output keying material, at most 255 blocks. -/
+def hkdfExpand (prk info : ByteArray) (length : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  let mut t := ByteArray.empty
+  for i in [1:(length + 31) / 32 + 1] do
+    t := hmacSha256 prk (t ++ info |>.push i.toUInt8)
+    out := out ++ t
+  return out.extract 0 length
+
+/-- Whether two byte strings are equal, in a time that depends on their length only. -/
+def constEq (a b : ByteArray) : Bool := Id.run do
+  if a.size != b.size then return false
+  let mut acc : UInt8 := 0
+  for i in [0:a.size] do
+    acc := acc ||| (a[i]! ^^^ b[i]!)
+  return acc == 0
 
 end Krisis.Crypto
