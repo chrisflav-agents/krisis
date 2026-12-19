@@ -466,6 +466,14 @@ def documentStore (s : Suite) : IO Unit := do
     s.check "on another document" ((← put "b" "1.pdf") matches .ok _)
     s.check "replacing one takes no more" ((← put "a" "1.pdf") matches .ok _)
     s.check "but no more than the bytes" ((← put "b" "2.pdf") matches .full)
+    -- A past document's files stop counting once purged, without the owner looking.
+    let old ← pushOk db "files" "a" { ticket with starts := 0, ends := some 50 } 100
+    let later := 50 + Db.keepFilesSeconds
+    let _ ← pushOk db "files" "c" { ticket with starts := later + 1000 } later
+    s.check "its files are purged on the next upload"
+      ((← Db.putFile db "files" "c" "1.pdf" "application/pdf" pdf later
+        (maxBytes := 2 * pdf.size)) matches .ok _)
+    s.check "and are gone" (← Db.fileOf? db old.id "1.pdf").isNone
 
 instance : Repr Json := ⟨fun j _ => j.compress⟩
 

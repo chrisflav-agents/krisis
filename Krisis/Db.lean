@@ -402,10 +402,18 @@ def withdrawDoc (db : Conn) (source externalId : String) (now : Int) : IO DocOut
     db exec!"UPDATE document SET status = 'withdrawn', updated_at = {i64 now} WHERE id = {d.id}"
     return .ok { d with status := .withdrawn, files := #[], updatedAt := now }
 
+/-- Delete the files of documents that have been off the list for `keepFilesSeconds`. It goes
+    through the files, of which there are few, not the documents, which only ever grow. -/
+def purgeFiles (db : Conn) (now : Int) : IO Unit :=
+  db exec!"DELETE FROM document_file WHERE (SELECT hide_at FROM document
+    WHERE id = document_file.document) <= {i64 (now - keepFilesSeconds)}"
+
 /-- Add a file to a document on the list, or replace the one of that name. The type and bytes
     are checked by the caller (`checkFile`). -/
 def putFile (db : Conn) (source externalId name type : String) (bytes : ByteArray) (now : Int)
     (maxBytes : Nat := maxBytesPerSource) : IO DocOutcome := withTransaction db do
+  -- Files of past documents count against `maxBytes` only until they are purged.
+  purgeFiles db now
   let some d ← findDoc? db source externalId | return .notFound
   if d.status == .withdrawn then return .conflict d "it is withdrawn"
   if !d.shown now then return .conflict d "it is off the list"
@@ -426,11 +434,6 @@ def deleteFile (db : Conn) (source externalId name : String) (now : Int) : IO Do
     db exec!"DELETE FROM document_file WHERE document = {d.id} AND name = {name}"
     touch db d.id now
     return .ok (← getDoc? db d.id).get!
-
-/-- Delete the files of documents that have been off the list for `keepFilesSeconds`. -/
-def purgeFiles (db : Conn) (now : Int) : IO Unit :=
-  db exec!"DELETE FROM document_file WHERE document IN (SELECT id FROM document
-    WHERE hide_at <= {i64 (now - keepFilesSeconds)})"
 
 /-- What the owner will need: active documents not yet past, soonest first. -/
 def upcoming (db : Conn) (now : Int) : IO (Array Document) := do
