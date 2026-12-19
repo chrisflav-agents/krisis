@@ -187,17 +187,20 @@ def docOutcome (now : Int) : Db.DocOutcome → ApiM ApiResponse
   | .ok d => ok (d.toJson now)
   | .notFound => fail (.notFound "no such document")
   | .conflict d why => fail (.docConflict why (d.toJson now))
+  | .full => fail (.tooMany s!"an agent keeps at most {Db.maxBytesPerSource} bytes of files")
 
 def push (ctx : AppContext) (source ext : String) (r : Req) : ApiM ApiResponse := do
   let p ← match Pushed.ofJson (← parseJson r.body) >>= Pushed.validate with
     | .ok p => pure p
     | .error e => fail (.badRequest e)
   let now ← liftIO nowSeconds
+  if let .error e := p.validateAt now then fail (.badRequest e)
   match ← ctx.dbM (Db.push · source ext p now) with
   | .ok d => ok (d.toJson now)
   | .withdrawn d =>
     fail (.docConflict s!"{ext} is withdrawn; push it under a new external id" (d.toJson now))
   | .full => fail (.tooMany s!"{Db.maxShownPerSource} documents are on the list already")
+  | .past => fail (.badRequest "it is past already: 'ends', or 'starts' without one, is gone by")
 
 def fileName (s : String) : ApiM String :=
   if validFileName s then pure s

@@ -74,7 +74,12 @@ at most 50 open at once — and take back its own; only the owner answers.
 
 A document is bounded the same way: its links are `https`, and its files are of four types,
 each checked by its first bytes, served as exactly that type and never as a page of krisis's.
-An agent has at most 50 documents on the list, 5 files of 10 MiB each to a document.
+An agent has at most 50 documents on the list, 5 files of 10 MiB each to a document, and
+200 MiB of files over all its documents. A new document must not be past already, and one moved
+back onto the list must find a place there, so moving documents into the past and back does not
+get round the 50; files go only onto documents on the list. A file is served with
+`Content-Security-Policy: sandbox; default-src 'none'`, so even one that slipped through runs
+nothing and loads nothing.
 
 An approval is shown with krisis's own words about a security key, so it is the one thing that
 must not come from just anyone: an asker lists approvals only if the configuration gives it an
@@ -165,11 +170,14 @@ link, or an Apple Wallet pass somewhere else), `pdf` opens one, `meeting` joins 
 carry its `passcode`, `web` opens any other page. `label` replaces the button's own words.
 
 A document is on the list from when it is pushed until its `ends`, or six hours after its
-`starts` without one — `hide_at` says when — and at most 90 days. Pushing again replaces what it
-says (a changed ticket, a moved meeting) and keeps its files; a document that is past comes back
-if its new time is not. Withdrawing is final, as closing is for a decision: a push that arrives
-after it, late or repeated, is a 409, and the agent pushes under a new external id. A past
-document's files are deleted 30 days after it is off the list; its record stays, so the agent
+`starts` without one — `hide_at` says when. It starts at most a year after it is pushed, and is
+off the list at most 90 days after it starts; a new one already past is a 400. Pushing again
+replaces what it says (a changed ticket, a moved meeting) and keeps its files; a document that
+is past comes back if its new time is not, and if the agent has a place for it on the list
+(else a 429). Files are added only while it is on the list. Withdrawing is final, as closing is
+for a decision: a push that arrives after it, late or repeated, is a 409, and the agent pushes
+under a new external id. A past document's files are deleted 30 days after it is off the list,
+and are then gone from its `files` in the agent's listing too; its record stays, so the agent
 can still read what became of it.
 
 An agent pushing a ticket with a wallet link and a PDF:

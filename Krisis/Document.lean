@@ -152,8 +152,11 @@ def maxPasscode : Nat := 100
 def maxReminders : Nat := 5
 /-- A reminder is at most this long before the start. -/
 def maxRemind : Nat := 30 * 86400
-/-- The longest a document stays on the list: an agent cannot pin one there for good. -/
+/-- The longest a document stays on the list once it starts: an agent cannot pin one there for
+    good. -/
 def maxSpan : Int := 90 * 86400
+/-- How far ahead a document may start, so that none waits under "Later" for years. -/
+def maxAhead : Int := 365 * 86400
 
 def DocLink.validate (l : DocLink) : Except String Unit := do
   if !validLink l.url then throw "a link is an https URL"
@@ -188,6 +191,12 @@ def Pushed.validate (p : Pushed) : Except String Pushed := do
   if p.remind.any (fun r => (p.remind.filter (· == r)).size > 1) then
     throw "two reminders are the same"
   pure p
+
+/-- Checks that need the time it is pushed at: it starts at most `maxAhead` from now. A past one
+    is the store's to judge, since updating a document to the past is fine but pushing a new one
+    is not. -/
+def Pushed.validateAt (p : Pushed) (now : Int) : Except String Unit := do
+  if p.starts > now + maxAhead then throw "a document starts at most a year from now"
 
 /-! ## Files
 

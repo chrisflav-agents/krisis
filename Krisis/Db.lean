@@ -317,8 +317,25 @@ def findDoc? (db : Conn) (source externalId : String) : IO (Option Document) := 
 /-- The most documents one agent may have on the list at once. -/
 def maxShownPerSource : Nat := 50
 
+/-- The most bytes of files one agent may keep, over all its documents. -/
+def maxBytesPerSource : Nat := 200 * 1024 * 1024
+
 /-- How long a past document's files are kept after it is off the list. -/
 def keepFilesSeconds : Int := 30 * 86400
+
+/-- How many documents an agent has on the list now. -/
+private def shownOf (db : Conn) (source : String) (now : Int) : IO Nat := do
+  let n ← (← db query!"SELECT count(*) FROM document
+    WHERE source = {source} AND status = 'active' AND hide_at > {i64 now}" as Int64).toArray
+  pure n[0]!.toInt.toNat
+
+/-- How many bytes of files an agent keeps, but for the one file named. -/
+private def bytesOf (db : Conn) (source id name : String) : IO Nat := do
+  let n ← (← db query!"SELECT coalesce(sum(f.size), 0) FROM document_file f
+    JOIN document d ON d.id = f.document
+    WHERE d.source = {source} AND NOT (f.document = {id} AND f.name = {name})"
+    as Int64).toArray
+  pure n[0]!.toInt.toNat
 
 /-- What pushing came to. -/
 inductive Pushing where
@@ -327,19 +344,21 @@ inductive Pushing where
   | withdrawn (d : Document)
   /-- The agent has `maxShownPerSource` documents on the list already. -/
   | full
+  /-- A new one that would never be on the list. -/
+  | past
 
 /-- Push, or push again. A new `(source, externalId)` is a new document; an active one takes
     what it is pushed now — a changed ticket, a moved meeting — its revision bumped if anything
-    changed; a withdrawn one stays withdrawn. -/
+    changed; a withdrawn one stays withdrawn. A new one must not be past already, and one that
+    is new or comes back on the list must find a place there. -/
 def push (db : Conn) (source externalId : String) (p : Pushed) (now : Int) : IO Pushing :=
   withTransaction db do
     let links := (Json.arr (p.links.map DocLink.toJson)).compress
     let remind := (toJson p.remind).compress
     match ← findDoc? db source externalId with
     | none =>
-      let n ← (← db query!"SELECT count(*) FROM document
-        WHERE source = {source} AND status = 'active' AND hide_at > {i64 now}" as Int64).toArray
-      if n[0]!.toInt ≥ maxShownPerSource then return .full
+      if p.hideAt ≤ now then return .past
+      if (← shownOf db source now) ≥ maxShownPerSource then return .full
       let id ← randomId
       db exec!"INSERT INTO document (id, source, external_id, kind, title, note, place, origin,
           links, starts, ends, hide_at, remind, revision, status, pushed_at, updated_at)
@@ -351,6 +370,9 @@ def push (db : Conn) (source externalId : String) (p : Pushed) (now : Int) : IO 
     | some d =>
       if d.status == .withdrawn then return .withdrawn d
       if d.pushed == p then return .ok d
+      -- One that comes back on the list takes a place there.
+      if !d.shown now && p.hideAt > now && (← shownOf db source now) ≥ maxShownPerSource then
+        return .full
       let revision := d.revision + 1
       db exec!"UPDATE document SET kind = {p.kind.name}, title = {p.title}, note = {p.note},
           place = {p.place}, origin = {p.origin}, links = {links}, starts = {i64 p.starts},
@@ -363,8 +385,10 @@ def push (db : Conn) (source externalId : String) (p : Pushed) (now : Int) : IO 
 inductive DocOutcome where
   | ok (d : Document)
   | notFound
-  /-- It is withdrawn, or has too many files already. -/
+  /-- It is withdrawn or off the list, or has too many files already. -/
   | conflict (d : Document) (why : String)
+  /-- The agent keeps `maxBytesPerSource` of files already. -/
+  | full
 
 private def touch (db : Conn) (id : String) (now : Int) : IO Unit :=
   db exec!"UPDATE document SET revision = revision + 1, updated_at = {i64 now} WHERE id = {id}"
@@ -378,14 +402,16 @@ def withdrawDoc (db : Conn) (source externalId : String) (now : Int) : IO DocOut
     db exec!"UPDATE document SET status = 'withdrawn', updated_at = {i64 now} WHERE id = {d.id}"
     return .ok { d with status := .withdrawn, files := #[], updatedAt := now }
 
-/-- Add a file to a document, or replace the one of that name. The type and bytes are checked
-    by the caller (`checkFile`). -/
-def putFile (db : Conn) (source externalId name type : String) (bytes : ByteArray) (now : Int) :
-    IO DocOutcome := withTransaction db do
+/-- Add a file to a document on the list, or replace the one of that name. The type and bytes
+    are checked by the caller (`checkFile`). -/
+def putFile (db : Conn) (source externalId name type : String) (bytes : ByteArray) (now : Int)
+    (maxBytes : Nat := maxBytesPerSource) : IO DocOutcome := withTransaction db do
   let some d ← findDoc? db source externalId | return .notFound
   if d.status == .withdrawn then return .conflict d "it is withdrawn"
+  if !d.shown now then return .conflict d "it is off the list"
   if !d.files.any (·.name == name) && d.files.size ≥ maxFiles then
     return .conflict d s!"a document has at most {maxFiles} files"
+  if (← bytesOf db source d.id name) + bytes.size > maxBytes then return .full
   db exec!"INSERT INTO document_file (document, name, type, size, data)
     VALUES ({d.id}, {name}, {type}, {Int64.ofNat bytes.size}, {bytes})
     ON CONFLICT (document, name) DO UPDATE SET type = excluded.type, size = excluded.size,

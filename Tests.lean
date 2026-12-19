@@ -103,6 +103,8 @@ def documentValidation (s : Suite) : IO Unit := do
   s.check "not for half a year" ({ ticket with ends := some (10000 + 180 * 86400) }.validate
     matches .error _)
   s.check "no negative start" ({ ticket with starts := -5 }.validate matches .error _)
+  s.check "a year ahead" (ticket.validateAt (10000 - maxAhead) matches .ok _)
+  s.check "not more" (ticket.validateAt (10000 - maxAhead - 1) matches .error _)
   s.check "reminders" ({ ticket with remind := #[3600, 86400] }.validate matches .ok _)
   s.check "not a year ahead" ({ ticket with remind := #[365 * 86400] }.validate matches .error _)
   s.eq "hidden at its end" ({ ticket with ends := some 20000 }.hideAt) (20000 : Int)
@@ -372,6 +374,7 @@ def pushOk (db : Db.Conn) (source ext : String) (p : Pushed) (now : Int) : IO Do
   | .ok d => pure d
   | .withdrawn _ => throw (IO.userError s!"{ext}: withdrawn")
   | .full => throw (IO.userError s!"{ext}: full")
+  | .past => throw (IO.userError s!"{ext}: past")
 
 /-- A fresh database for `act`, removed afterwards. -/
 def withTempDb (act : Db.Conn → IO Unit) : IO Unit := do
@@ -436,10 +439,33 @@ def documentStore (s : Suite) : IO Unit := do
     s.check "kept for a while" (← Db.fileOf? db past.id "a.pdf").isSome
     let _ ← Db.upcoming db (past.pushed.hideAt + Db.keepFilesSeconds)
     s.check "then gone" (← Db.fileOf? db past.id "a.pdf").isNone
+    s.check "no file for a past one"
+      ((← Db.putFile db "travel" "past" "b.pdf" "application/pdf" pdf past.pushed.hideAt)
+        matches .conflict _ _)
+    s.check "a new one already past is refused"
+      ((← Db.push db "travel" "gone" { ticket with starts := 1000 } (1000 + graceSeconds))
+        matches .past)
+    s.check "an old one moved into the past is fine"
+      ((← Db.push db "travel" "later" { ticket with starts := 900 } (900 + graceSeconds))
+        matches .ok _)
     let mut full := false
     for i in [0:Db.maxShownPerSource + 1] do
       if let .full ← Db.push db "flood" s!"f{i}" ticket 100 then full := true
     s.check s!"at most {Db.maxShownPerSource} on the list per agent" full
+    -- Moved into the past and back, one does not get round the limit.
+    let _ ← Db.push db "flood" "f0" { ticket with starts := 0, ends := some 50 } 100
+    s.check "a free place" ((← Db.push db "flood" "new" ticket 100) matches .ok _)
+    s.check "so the past one cannot come back"
+      ((← Db.push db "flood" "f0" ticket 100) matches .full)
+    -- Files count against the agent's bytes, all its documents together.
+    let _ ← pushOk db "files" "a" ticket 100
+    let _ ← pushOk db "files" "b" ticket 100
+    let put (ext name : String) := Db.putFile db "files" ext name "application/pdf" pdf 100
+      (maxBytes := 2 * pdf.size)
+    s.check "within the bytes" ((← put "a" "1.pdf") matches .ok _)
+    s.check "on another document" ((← put "b" "1.pdf") matches .ok _)
+    s.check "replacing one takes no more" ((← put "a" "1.pdf") matches .ok _)
+    s.check "but no more than the bytes" ((← put "b" "2.pdf") matches .full)
 
 instance : Repr Json := ⟨fun j _ => j.compress⟩
 
@@ -533,14 +559,23 @@ def documentApi (s : Suite) : IO Unit := do
     let r ← call travel .get "documents/trip-1"
     s.eq "and still withdrawn" (statusOf r, json r "status") (200, Json.str "withdrawn")
 
-    -- One already past is not shown.
-    let past := (Json.mkObj [("kind", "meeting"), ("title", "Yesterday's call"),
-      ("starts", toJson (now - 86400))]).compress
-    let r ← call travel .put "documents/past" past
-    s.eq "past: taken, not shown" (statusOf r, json r "shown") (200, Json.bool false)
+    -- One already past is not taken; one moved into the past is not shown.
+    let call' (starts : Int) := (Json.mkObj [("kind", "meeting"), ("title", "A call"),
+      ("starts", toJson starts)]).compress
+    s.eq "past: refused" (statusOf (← call travel .put "documents/past" (call' (now - 86400)))) 400
+    s.eq "nor years ahead"
+      (statusOf (← call travel .put "documents/far" (call' (now + 2 * 365 * 86400)))) 400
+    let r ← call travel .put "documents/call" (call' (now + 3600))
+    let callId := json r "id"
+    s.eq "a call" (statusOf r, json r "shown") (200, Json.bool true)
+    let r ← call travel .put "documents/call" (call' (now - 86400))
+    s.eq "moved into the past: taken, not shown" (statusOf r, json r "id", json r "shown")
+      (200, callId, Json.bool false)
     let r ← call owner .get "upcoming"
     s.check "not upcoming" (!((json r "upcoming").getArr?.toOption.getD #[]).any
-      (·.getObjValD "id" == json r "id"))
+      (·.getObjValD "id" == callId))
+    s.eq "no file for it" (statusOf (← call travel .put "documents/call/files/a.pdf" (bytes := pdf)
+      (type := "application/pdf"))) 409
 
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
