@@ -107,11 +107,37 @@ def DocStatus.ofName? : String → Option DocStatus
   | "withdrawn" => some .withdrawn
   | _ => none
 
+/-- What a file is for: a page to read, or a code to be scanned off the screen. -/
+inductive FileKind where
+  | file
+  /-- A scan code — QR, Aztec, PDF417 — as an image: shown large, on white, the screen kept on. -/
+  | code
+  deriving BEq, Repr, Inhabited
+
+def FileKind.name : FileKind → String
+  | .file => "file"
+  | .code => "code"
+
+def FileKind.ofName? : String → Option FileKind
+  | "file" => some .file
+  | "code" => some .code
+  | _ => none
+
+/-- What an agent says of a file beside its bytes: the tab's label, and what it is for. -/
+structure FileMeta where
+  title : Option String := none
+  kind : FileKind := .file
+  deriving BEq, Repr, Inhabited
+
 /-- A file of a document, without its bytes. -/
 structure DocFile where
   name : String
   type : String
   size : Nat
+  title : Option String := none
+  kind : FileKind := .file
+  /-- The agent's reusable file it shows, rather than bytes of its own. -/
+  reusable : Option String := none
   deriving BEq, Repr, Inhabited
 
 structure Document where
@@ -200,21 +226,33 @@ def Pushed.validateAt (p : Pushed) (now : Int) : Except String Unit := do
 
 /-! ## Files
 
-Only what the owner opens with one tap, each checked by its first bytes as well as its type:
-served from krisis's own origin, a file must be what it says it is. -/
+Only what the owner opens or is shown with one tap. What a file is, is read off its bytes, not
+taken from the agent: a type it names must be the one its bytes are, and a type only text can be
+(plain text, HTML, SVG) is taken for valid UTF-8 text alone. Served from krisis's own origin, a
+file must be what it says it is. -/
 
 /-- The largest file taken. -/
 def maxFileBytes : Nat := 10 * 1024 * 1024
 def maxFiles : Nat := 5
 def maxFileName : Nat := 100
+/-- A file's title is a tab's label. -/
+def maxFileTitle : Nat := 40
 
-/-- The file types taken, and how each one starts. -/
-def fileTypes : List (String × ByteArray) := [
+/-- The file types told by their first bytes, and those bytes. -/
+def binaryTypes : List (String × ByteArray) := [
   ("application/pdf", "%PDF-".toUTF8),
   ("image/png", ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   ("image/jpeg", ByteArray.mk #[0xff, 0xd8, 0xff]),
   -- An Apple Wallet pass is a ZIP archive.
   ("application/vnd.apple.pkpass", ByteArray.mk #[0x50, 0x4b, 0x03, 0x04])]
+
+/-- The file types that are text: UTF-8, served with that charset. -/
+def textTypes : List String := ["text/plain", "text/html", "image/svg+xml"]
+
+def fileTypes : List String := binaryTypes.map (·.1) ++ textTypes
+
+/-- Whether a file of this type is an image, which may be a scan code. -/
+def isImage (type : String) : Bool := type.startsWith "image/"
 
 /-- A file's name: letters, digits and `. _ -`, not starting with a dot. -/
 def validFileName (s : String) : Bool :=
@@ -225,13 +263,100 @@ def validFileName (s : String) : Bool :=
 def mediaType (header : String) : String :=
   ((header.splitOn ";").headD "").trimAscii.toString.toLower
 
-/-- Whether these bytes may be kept as a file of this type. -/
-def checkFile (type : String) (bytes : ByteArray) : Except String Unit := do
-  let some (_, magic) := fileTypes.find? (·.1 == type)
-    | throw s!"a file is one of {", ".intercalate (fileTypes.map (·.1))}"
+/-- The type these bytes start as, of those told by their first bytes. -/
+def sniffBinary (bytes : ByteArray) : Option String :=
+  binaryTypes.findSome? fun (type, magic) =>
+    if bytes.size ≥ magic.size && (bytes.extract 0 magic.size).toList == magic.toList then
+      some type
+    else none
+
+/-- Text: UTF-8, without NUL or other control characters but tab, line breaks and form feed. -/
+def textOf? (bytes : ByteArray) : Option String := do
+  let s ← String.fromUTF8? bytes
+  if s.any fun c => (c.toNat < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\x0c') ||
+      c.toNat == 0x7f then none
+  else some s
+
+/-- Whether these bytes may be kept as a file the agent says is of `declared` type, and the type
+    they are kept as. An agent that names no type (or `application/octet-stream`) gets the one
+    the bytes start as; a text type is taken only as named, since bytes do not tell plain text
+    from HTML. -/
+def checkFile (declared : String) (bytes : ByteArray) : Except String String := do
+  let declared := mediaType declared
   if bytes.size > maxFileBytes then throw s!"a file is at most {maxFileBytes} bytes"
-  if bytes.size < magic.size || (bytes.extract 0 magic.size).toList != magic.toList then
-    throw s!"this is not a {type} file"
+  if bytes.size == 0 then throw "a file is not empty"
+  if !declared.isEmpty && declared != "application/octet-stream" && !fileTypes.contains declared
+  then throw s!"a file is one of {", ".intercalate fileTypes}"
+  match sniffBinary bytes with
+  | some type =>
+    if declared.isEmpty || declared == "application/octet-stream" || declared == type then
+      pure type
+    else throw s!"this is not a {declared} file: it is {type}"
+  | none =>
+    if let some (type, _) := binaryTypes.find? (·.1 == declared) then
+      throw s!"this is not a {type} file"
+    if !textTypes.contains declared then
+      throw s!"a file is one of {", ".intercalate fileTypes}: name the type of a text"
+    let some text := textOf? bytes | throw s!"this is not a {declared} file: it is not UTF-8 text"
+    if declared == "image/svg+xml" && (text.toLower.splitOn "<svg").length ≤ 1 then
+      throw "this is not an SVG image"
+    pure declared
+
+def FileMeta.validate (m : FileMeta) (type : String) : Except String Unit := do
+  if let some t := m.title then
+    if t.trimAscii.isEmpty || t.length > maxFileTitle || !plainLine t then
+      throw s!"a file's title is one line of plain text, up to {maxFileTitle} characters"
+  if m.kind == .code && !isImage type then throw "only an image is a scan code"
+
+/-- A file's description from a request's query: `?title=…&kind=code`. -/
+def FileMeta.ofQuery (query : String → Option String) : Except String FileMeta := do
+  let kind ← match query "kind" with
+    | none => pure .file
+    | some k => match FileKind.ofName? k with
+      | some k => pure k
+      | none => throw "a file's 'kind' is file or code"
+  pure { title := query "title", kind }
+
+def FileMeta.ofJson (j : Json) : Except String FileMeta := do
+  let title : Option String ← optField j "title"
+  let kind : Option String ← optField j "kind"
+  let kind ← match kind with
+    | none => pure .file
+    | some k => match FileKind.ofName? k with
+      | some k => pure k
+      | none => throw "a file's 'kind' is file or code"
+  pure { title, kind }
+
+/-! ## Reusable files
+
+A file an agent needs again and again — a railcard's code, a membership card — is kept once,
+under a name of the agent's, and shown on any of its documents by that name rather than uploaded
+to each. It is the agent's alone: only its own documents can show it. It may expire, and is gone
+then, from every document showing it; the agent can delete it before. -/
+
+/-- The most reusable files an agent keeps. -/
+def maxReusable : Nat := 20
+/-- How far ahead a reusable file may expire. -/
+def maxKeepAhead : Int := 3 * 365 * 86400
+
+structure Reusable where
+  name : String
+  type : String
+  size : Nat
+  info : FileMeta := {}
+  expires : Option Int := none
+  updatedAt : Int
+  deriving BEq, Repr, Inhabited
+
+def Reusable.toJson (r : Reusable) : Json :=
+  Json.mkObj [("name", r.name), ("type", r.type), ("size", r.size),
+    ("title", Lean.toJson r.info.title), ("kind", r.info.kind.name),
+    ("expires", Lean.toJson r.expires), ("updated_at", r.updatedAt)]
+
+def validateExpires (expires : Option Int) (now : Int) : Except String Unit := do
+  if let some e := expires then
+    if e ≤ now then throw "'expires' is past already"
+    if e > now + maxKeepAhead then throw "a reusable file expires at most three years from now"
 
 /-! ## JSON -/
 
@@ -267,6 +392,7 @@ def Pushed.ofJson (j : Json) : Except String Pushed := do
 
 def DocFile.toJson (docId : String) (f : DocFile) : Json :=
   Json.mkObj [("name", f.name), ("type", f.type), ("size", f.size),
+    ("title", Lean.toJson f.title), ("kind", f.kind.name), ("reusable", Lean.toJson f.reusable),
     ("url", s!"/api/upcoming/{docId}/files/{f.name}")]
 
 def Document.toJson (d : Document) (now : Int) : Json :=

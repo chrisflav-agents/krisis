@@ -45,6 +45,8 @@ structure Req where
   body : String
   bytes : ByteArray := .empty
   header : String → Option String
+  /-- A query parameter, percent-decoded. -/
+  query : String → Option String := fun _ => none
 
 /-- The token of `Authorization: Bearer <token>`; the scheme is matched without regard to case. -/
 def bearerOf (header : String → Option String) : Option String := do
@@ -58,6 +60,7 @@ def maxBodyBytes : Nat := 64 * 1024
 /-- The largest body of a request to this path: a file upload's is a file's. -/
 def bodyLimit : List String → Nat
   | ["documents", _, "files", _] => maxFileBytes
+  | ["files", _] => maxFileBytes
   | _ => maxBodyBytes
 
 structure ApiResponse where
@@ -211,11 +214,46 @@ def fileName (s : String) : ApiM String :=
   else fail (.badRequest s!"a file name is up to {maxFileName} letters, digits and . _ -, \
     not starting with a dot")
 
+def refOutcome (now : Int) : Db.RefOutcome → ApiM ApiResponse
+  | .doc o => docOutcome now o
+  | .noReusable => fail (.notFound "no such reusable file")
+  | .invalid why => fail (.badRequest why)
+
+/-- A file's bytes, with their type: what the agent names, checked against what they are. -/
+def fileBytes (r : Req) : ApiM String :=
+  match checkFile ((r.header "content-type").getD "") r.bytes with
+  | .ok type => pure type
+  | .error e => fail (.badRequest e)
+
+/-- A file's description from the query, checked for a file of `type`. -/
+def fileMeta (r : Req) (type : String) : ApiM FileMeta :=
+  match FileMeta.ofQuery r.query >>= fun m => (m.validate type).map fun _ => m with
+  | .ok m => pure m
+  | .error e => fail (.badRequest e)
+
+/-- `PUT /api/documents/<ext>/files/<name>`: the bytes of a file, described by the query; or, as
+    JSON, the agent's reusable file to show under this name (`{"reusable": …}`), or a new
+    description of the file of this name (`{"title": …, "kind": …}`). -/
 def upload (ctx : AppContext) (source ext name : String) (r : Req) : ApiM ApiResponse := do
-  let type := mediaType ((r.header "content-type").getD "")
-  if let .error e := checkFile type r.bytes then fail (.badRequest e)
   let now ← liftIO nowSeconds
-  docOutcome now (← ctx.dbM (Db.putFile · source ext name type r.bytes now))
+  if mediaType ((r.header "content-type").getD "") == "application/json" then
+    let j ← parseJson r.body
+    let info ← match FileMeta.ofJson j with
+      | .ok m => pure m
+      | .error e => fail (.badRequest e)
+    let ref : Option String ← match optField (α := String) j "reusable" with
+      | .ok v => pure v
+      | .error e => fail (.badRequest e)
+    let given := (j.getObjVal? "title").isOk || (j.getObjVal? "kind").isOk
+    match ref with
+    | some ref =>
+      let ref ← fileName ref
+      refOutcome now (← ctx.dbM (Db.putRef · source ext name ref (if given then some info else none) now))
+    | none => refOutcome now (← ctx.dbM (Db.describeFile · source ext name info now))
+  else
+    let type ← fileBytes r
+    let info ← fileMeta r type
+    docOutcome now (← ctx.dbM (Db.putFile · source ext name type r.bytes now info))
 
 def documentRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse := do
   let now ← liftIO nowSeconds
@@ -234,6 +272,39 @@ def documentRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResp
     docOutcome now (← ctx.dbM (Db.deleteFile · source (← externalId e) (← fileName f) now))
   | _, _ => fail (.notFound "no such endpoint")
 
+/-- `PUT /api/files/<name>?title=…&kind=…&expires=…`: keep a reusable file. -/
+def keepReusable (ctx : AppContext) (source name : String) (r : Req) : ApiM ApiResponse := do
+  let type ← fileBytes r
+  let info ← fileMeta r type
+  let now ← liftIO nowSeconds
+  let expires ← match r.query "expires" with
+    | none => pure none
+    | some e => match e.toInt? with
+      | some e => pure (some e)
+      | none => fail (.badRequest "'expires' is seconds since 1970")
+  if let .error e := validateExpires expires now then fail (.badRequest e)
+  match ← ctx.dbM (Db.putReusable · source name type r.bytes info expires now) with
+  | .ok f => ok f.toJson
+  | .tooMany => fail (.tooMany s!"an agent keeps at most {maxReusable} reusable files")
+  | .full => fail (.tooMany s!"an agent keeps at most {Db.maxBytesPerSource} bytes of files")
+
+def reusableRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResponse := do
+  let now ← liftIO nowSeconds
+  match r.method, r.segments with
+  | .get, ["files"] =>
+    let fs ← ctx.dbM (Db.reusableOf · source now)
+    ok (Json.mkObj [("files", Json.arr (fs.map (·.toJson)))])
+  | .get, ["files", n] =>
+    let some f ← ctx.dbM (Db.findReusable? · source (← fileName n) now)
+      | fail (.notFound "no such reusable file")
+    ok f.toJson
+  | .put, ["files", n] => keepReusable ctx source (← fileName n) r
+  | .delete, ["files", n] =>
+    if ← ctx.dbM (Db.deleteReusable · source (← fileName n) now) then
+      ok (Json.mkObj [("deleted", ← fileName n)])
+    else fail (.notFound "no such reusable file")
+  | _, _ => fail (.notFound "no such endpoint")
+
 def askerRoutes (ctx : AppContext) (asker : Asker) (r : Req) : ApiM ApiResponse := do
   let source := asker.name
   match r.method, r.segments with
@@ -247,6 +318,7 @@ def askerRoutes (ctx : AppContext) (asker : Asker) (r : Req) : ApiM ApiResponse 
   | .delete, ["asked", e] => askerEvent ctx source (← externalId e) .withdraw
   | .post, ["asked", e, "resolve"] => askerEvent ctx source (← externalId e) .resolve
   | _, "documents" :: _ => documentRoutes ctx source r
+  | _, "files" :: _ => reusableRoutes ctx source r
   | _, _ => fail (.notFound "no such endpoint")
 
 /-! ## The owner -/
@@ -375,7 +447,8 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     let ds ← ctx.dbM (Db.upcoming · now)
     ok (Json.mkObj [("upcoming", Json.arr (ds.map (·.toJson now)))])
   | .get, ["upcoming", id, "files", name] =>
-    let some f ← ctx.dbM (Db.fileOf? · id name) | fail (.notFound "no such file")
+    let some f ← ctx.dbM (Db.fileOf? · id name (← liftIO nowSeconds))
+      | fail (.notFound "no such file")
     -- The name is letters, digits and `. _ -` (`validFileName`): nothing to quote.
     pure { file := some f, headers := [("Content-Disposition", s!"inline; filename=\"{name}\"")] }
   | _, _ => fail (.notFound "no such endpoint")
@@ -393,6 +466,7 @@ def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := 
              s!"{ctx.sessionCookie}={ctx.cookieAttrs "Strict"}; Max-Age=0")] }
   | .owner _, _, "asked" :: _ => fail (.forbidden "only an asker asks")
   | .owner _, _, "documents" :: _ => fail (.forbidden "only an agent pushes documents")
+  | .owner _, _, "files" :: _ => fail (.forbidden "only an agent keeps reusable files")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
   | .asker _, _, "approvals" :: _ => fail (.forbidden "only the owner reads the list")
   | .asker _, _, "upcoming" :: _ => fail (.forbidden "only the owner reads what is upcoming")
@@ -414,18 +488,25 @@ def runApi (ctx : AppContext) (p : Principal) (r : Req) : IO ApiResponse := do
 def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
-/-- The headers a file of `type` is sent with: exactly the type it was checked to be, opened in
-    place where the browser can, running nothing of krisis's. A PDF is not sandboxed: browsers
-    show it with a built-in viewer that a CSP sandbox turns off, and a phone opening a ticket is
-    what it is for. -/
+/-- What a file other than a PDF may do when the browser shows it: nothing. It runs no script,
+    loads nothing but images inline in it, and is a unique origin of its own (`sandbox`); its own
+    styles stay, so that an HTML mail or an SVG looks as it should. Only krisis's page may frame
+    it. -/
+def sandboxedFile : String :=
+  "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'"
+
+/-- The headers a file of `type` is sent with: exactly the type it was checked to be, text as
+    UTF-8, shown in place where the browser can, in a frame of krisis's page at most, running
+    nothing of krisis's. A PDF is not sandboxed: browsers show it with a built-in viewer that a
+    CSP sandbox turns off, and a phone opening a ticket is what it is for. -/
 def fileHeaders (type : String) : List (String × String) :=
-  [("Content-Type", type),
+  [("Content-Type", if type.startsWith "text/" then type ++ "; charset=utf-8" else type),
    ("Cache-Control", "private, no-store"),
    ("X-Content-Type-Options", "nosniff"),
-   ("X-Frame-Options", "DENY")] ++
-  (if type == "application/pdf" then []
-   else [("Content-Security-Policy", "sandbox; default-src 'none'")]) ++
-  [("Referrer-Policy", "no-referrer")]
+   ("X-Frame-Options", "SAMEORIGIN"),
+   ("Content-Security-Policy",
+     if type == "application/pdf" then "frame-ancestors 'self'" else sandboxedFile),
+   ("Referrer-Policy", "no-referrer")]
 
 def buildResponse (r : ApiResponse) : Async (Response Body.Full) :=
   if let some (type, bytes) := r.file then
@@ -531,6 +612,7 @@ def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
 def staticFile : List String → String
   | ["app.js"] => "app.js"
   | ["return.js"] => "return.js"
+  | ["files.js"] => "files.js"
   | ["style.css"] => "style.css"
   | ["sw.js"] => "sw.js"
   | ["manifest.webmanifest"] => "manifest.webmanifest"
@@ -606,7 +688,8 @@ instance : Handler AppHandler where
         catch _ => pure none
       let some (bytes : ByteArray) := bytes | apiError .tooLarge
       let r : Req := { method := req.line.method, segments := rest, bytes
-                       body := (String.fromUTF8? bytes).getD "", header := headerValue req }
+                       body := (String.fromUTF8? bytes).getD "", header := headerValue req
+                       query := fun k => req.line.uri.query.get k }
       return ((← buildResponse (← (runApi ctx p r : IO ApiResponse)) : Response Body.Full) :
         Response Body.Any)
     | _, _, _ => return ((← serveStatic ctx req.line.method segs : Response Body.Full) :
