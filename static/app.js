@@ -194,9 +194,11 @@ function button(text, cls) {
   return a;
 }
 
-// A file is krisis's own: signed in, the session cookie goes with the link; with a token, the
-// file is fetched with it and opened from memory. The tab is opened at the tap, before the
-// fetch, so that no popup blocker stops it.
+// A file is krisis's own. A PDF or a wallet pass, with a token, is fetched with it and opened
+// from memory; anything else is opened at its URL, which the service worker answers with the
+// token, having been told first that the page opens it (see `openingFor`). The tab is opened at
+// the tap, before the fetch, so that no popup blocker stops it, and it is not given the page as
+// its opener.
 function fileButton(file) {
   const name = file.title || file.name;
   const text = file.type === "application/vnd.apple.pkpass" ? "Add to Apple Wallet"
@@ -204,13 +206,18 @@ function fileButton(file) {
   const a = button(text, file.type === "application/vnd.apple.pkpass" ? "wallet" : "file");
   a.href = file.url;
   a.addEventListener("click", async (event) => {
-    if (!token()) return;
     event.preventDefault();
     const tab = window.open("", "_blank");
+    if (tab) tab.opener = null;
     try {
-      const res = await fetch(file.url, { headers: { Authorization: "Bearer " + token() } });
-      if (!res.ok) throw new Error("the file is gone");
-      const url = URL.createObjectURL(await res.blob());
+      let url = file.url;
+      if (openingFor(file, !!token()) === "blob") {
+        const res = await fetch(file.url, { headers: { Authorization: "Bearer " + token() } });
+        if (!res.ok) throw new Error("the file is gone");
+        url = URL.createObjectURL(await res.blob());
+      } else {
+        await announceOpening(file.url);
+      }
       if (tab) tab.location = url;
       else window.location = url;
     } catch (e) {
@@ -219,6 +226,20 @@ function fileButton(file) {
     }
   });
   return a;
+}
+
+// Tell the service worker that the page is about to open `url` in a tab: only then does it send
+// the token with that navigation, which a link elsewhere could equally start. Waits for its
+// answer, a second at most.
+function announceOpening(url) {
+  const worker = "serviceWorker" in navigator && navigator.serviceWorker.controller;
+  if (!worker) return Promise.resolve();
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => resolve();
+    setTimeout(resolve, 1000);
+    worker.postMessage({ opening: new URL(url, location.href).pathname }, [channel.port2]);
+  });
 }
 
 function passcode(code) {

@@ -3,7 +3,7 @@
 // their buttons where the platform has them. Questions need the network: they are never kept.
 "use strict";
 
-const shell = "krisis-shell-v3";
+const shell = "krisis-shell-v4";
 const documents = "krisis-documents";
 // The owner's token, where the page signs in with one rather than a session, and this device's
 // label: what the worker needs of the page's to act for it.
@@ -118,10 +118,33 @@ async function keepFiles(data) {
   }
 }
 
+// Files the page has just said it opens in a tab, by path, until when that is good for.
+const opening = new Map();
+
+self.addEventListener("message", (event) => {
+  if (!event.data || typeof event.data.opening !== "string") return;
+  opening.set(event.data.opening, Date.now() + 10000);
+  if (event.ports[0]) event.ports[0].postMessage(true);
+});
+
+// Whether a navigation to a file is krisis's own, and so gets the token. Anything a page fetches
+// is: only krisis's pages are this worker's. A frame is: only krisis's pages may frame a file
+// (`frame-ancestors 'self'`), and the browser keeps another site's frames apart from this
+// worker and its caches anyway. A tab is if the page said, just before, that it opens that
+// file -- a link on another site to the same URL is not; it gets the file only with a session.
+function own(request) {
+  if (request.mode !== "navigate" || request.destination !== "document") return true;
+  const path = new URL(request.url).pathname;
+  const until = opening.get(path);
+  opening.delete(path);
+  return until !== undefined && until >= Date.now();
+}
+
 // A file: from the device if it is kept there -- a ticket opens at once, network or not -- and
 // else from the network. A frame of the ticket (a PDF, a mail) or a tab opening a file is a
 // navigation, which cannot be given headers: it is fetched anew, with the token.
 async function file(request) {
+  if (!own(request)) return fetch(new Request(request.url, { credentials: "same-origin" }));
   const hit = await (await caches.open(documents)).match(new URL(request.url).pathname);
   if (hit) return hit;
   if (request.mode === "navigate") {

@@ -60,4 +60,19 @@ function tabsFor(files) {
   return { tabs, buttons };
 }
 
-if (typeof module === "object") module.exports = { rendererFor, tabLabel, tabsFor };
+// How a file's button opens it in a tab. With a token, a PDF or a wallet pass is fetched with it
+// and opened from memory, as a `blob:` URL; that URL is krisis's own origin and keeps none of the
+// file's headers, so nothing else ever is: HTML, SVG or text opened that way could run as krisis
+// itself. Every other file, and every file without a token (the session cookie goes along), is
+// navigated to: the service worker answers it with the token and the server's headers, the CSP
+// sandbox among them.
+const blobTypes = ["application/pdf", "application/vnd.apple.pkpass"];
+
+function openingFor(file, withToken) {
+  const type = String(file.type || "").split(";")[0].trim().toLowerCase();
+  return withToken && blobTypes.includes(type) ? "blob" : "navigate";
+}
+
+if (typeof module === "object") {
+  module.exports = { rendererFor, tabLabel, tabsFor, openingFor };
+}

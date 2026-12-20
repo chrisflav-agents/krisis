@@ -2,7 +2,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert");
-const { rendererFor, tabLabel, tabsFor } = require("../static/files.js");
+const { rendererFor, tabLabel, tabsFor, openingFor } = require("../static/files.js");
 
 test("each type has its renderer", () => {
   assert.strictEqual(rendererFor({ type: "image/png" }), "image");
@@ -61,4 +61,23 @@ test("two tabs alike are told apart", () => {
 test("no files, no tabs", () => {
   assert.deepStrictEqual(tabsFor([]), { tabs: [], buttons: [] });
   assert.deepStrictEqual(tabsFor(undefined), { tabs: [], buttons: [] });
+});
+
+test("with a token, only a PDF or a wallet pass is opened from memory", () => {
+  assert.strictEqual(openingFor({ type: "application/pdf" }, true), "blob");
+  assert.strictEqual(openingFor({ type: "application/vnd.apple.pkpass" }, true), "blob");
+});
+
+test("HTML, SVG, text and images are opened at their URL, never from memory", () => {
+  for (const type of ["text/html", "text/html; charset=utf-8", "TEXT/HTML", "image/svg+xml",
+    "text/plain; charset=utf-8", "image/png", "image/jpeg", "application/zip", undefined]) {
+    assert.strictEqual(openingFor({ type }, true), "navigate", String(type));
+  }
+  assert.strictEqual(openingFor({ type: "image/svg+xml", kind: "code" }, true), "navigate");
+});
+
+test("without a token, every file is opened at its URL", () => {
+  assert.strictEqual(openingFor({ type: "application/pdf" }, false), "navigate");
+  assert.strictEqual(openingFor({ type: "application/vnd.apple.pkpass" }, false), "navigate");
+  assert.strictEqual(openingFor({ type: "text/html" }, false), "navigate");
 });
