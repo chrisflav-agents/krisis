@@ -343,6 +343,20 @@ def notificationRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   | .post, ["notifications", "test"] => testMessage ctx
   | _, _ => fail (.notFound "no such endpoint")
 
+/-- The approval kleis sends the owner back from (`#approval=<its id>:<status>`): kleis's id is
+    the decision's external id under an asker that lists approvals. Only approvals, and only such
+    askers': the id of a question, or one under an agent asking questions, names nothing here.
+    Should two such askers use the same id, the one changed last is the one just decided. -/
+def approvalOf (ctx : AppContext) (ext : String) : ApiM ApiResponse := do
+  let _ ← ctx.dbM (Db.expireDue · (← liftIO nowSeconds))
+  let mut found : Option Decision := none
+  for a in ctx.config.askers do
+    if a.approvalOrigin.isNone then continue
+    if let some d ← ctx.dbM (Db.find? · a.name ext) then
+      if d.asked.kind == .approval && found.all (·.updatedAt ≤ d.updatedAt) then found := some d
+  let some d := found | fail (.notFound "no such approval")
+  ok (d.toOwnerJson ctx.config.publicOrigin)
+
 def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   match r.method, r.segments with
   | _, "notifications" :: _ => notificationRoutes ctx r
@@ -355,6 +369,7 @@ def ownerRoutes (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     let some d ← ctx.dbM (Db.get? · id) | fail (.notFound "no such decision")
     ok (d.toOwnerJson ctx.config.publicOrigin)
   | .post, ["decisions", id, "answer"] => answer ctx id r
+  | .get, ["approvals", e] => approvalOf ctx (← externalId e)
   | .get, ["upcoming"] =>
     let now ← liftIO nowSeconds
     let ds ← ctx.dbM (Db.upcoming · now)
@@ -379,6 +394,7 @@ def dispatch (ctx : AppContext) (p : Principal) (r : Req) : ApiM ApiResponse := 
   | .owner _, _, "asked" :: _ => fail (.forbidden "only an asker asks")
   | .owner _, _, "documents" :: _ => fail (.forbidden "only an agent pushes documents")
   | .asker _, _, "decisions" :: _ => fail (.forbidden "only the owner reads the list")
+  | .asker _, _, "approvals" :: _ => fail (.forbidden "only the owner reads the list")
   | .asker _, _, "upcoming" :: _ => fail (.forbidden "only the owner reads what is upcoming")
   | .asker _, _, "notifications" :: _ => fail (.forbidden "only the owner is notified")
   | .owner _, _, _ => ownerRoutes ctx r
@@ -514,6 +530,7 @@ def callback (ctx : AppContext) (c : OidcConfig) (origin : String)
     name another file. -/
 def staticFile : List String → String
   | ["app.js"] => "app.js"
+  | ["return.js"] => "return.js"
   | ["style.css"] => "style.css"
   | ["sw.js"] => "sw.js"
   | ["manifest.webmanifest"] => "manifest.webmanifest"

@@ -3,13 +3,13 @@
 // their buttons where the platform has them. Questions need the network: they are never kept.
 "use strict";
 
-const shell = "krisis-shell-v1";
+const shell = "krisis-shell-v2";
 const documents = "krisis-documents";
 // The owner's token, where the page signs in with one rather than a session, and this device's
 // label: what the worker needs of the page's to act for it.
 const auth = "krisis-auth";
-const shellFiles = ["/", "/app.js", "/style.css", "/manifest.webmanifest", "/icon-192.png",
-  "/badge-96.png"];
+const shellFiles = ["/", "/app.js", "/return.js", "/style.css", "/manifest.webmanifest",
+  "/icon-192.png", "/badge-96.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(shell).then((c) => c.addAll(shellFiles))

@@ -118,7 +118,8 @@ function render(decision) {
       // Installed as an app, the page it is decided at opens in the app's own window, so the way
       // back lands in the app and not in a browser beside it.
       if (standalone()) a.removeAttribute("target");
-      a.addEventListener("click", () => awaitReturn(decision.id));
+      const back = "decisions/" + encodeURIComponent(decision.id);
+      a.addEventListener("click", () => awaitReturn(back));
     }
     li.querySelector(".approval").hidden = false;
     return li;
@@ -404,10 +405,10 @@ function route() {
   } else if ($("ticket").open) {
     $("ticket").close();
   }
-  if (hash.startsWith("decision-")) {
-    const id = hash.slice("decision-".length);
+  const back = returnTarget(location.search, location.hash);
+  if (back) {
     history.replaceState(null, "", location.pathname);
-    returned(id);
+    returned(back);
   } else if (hash.startsWith("decision=")) {
     const details = [...document.querySelectorAll("#list details")]
       .find((d) => d.dataset.id === hash.slice("decision=".length));
@@ -418,9 +419,10 @@ function route() {
   }
 }
 
-// Back from deciding an approval at its link (`#decision-<id>`). The asker reports it decided
-// once the page it was decided at has told it, which may take a moment: until then it is shown
-// as waiting for confirmation, and looked at again every few seconds for a while.
+// Back from deciding an approval at its link (`?decision=<id>`, kleis's `#approval=<its id>:...`;
+// see return.js), read at `path`: `decisions/<id>` or `approvals/<kleis's id>`. The asker reports
+// it decided once the page it was decided at has told it, which may take a moment: until then it
+// is shown as waiting for confirmation, and looked at again every few seconds for a while.
 const returnKey = "krisis-returning";
 const pollEvery = 2000;
 const pollFor = 60000;
@@ -436,9 +438,9 @@ const statusWords = {
 
 // Opening the link is remembered for a while, so that coming back to this page some other way
 // -- the tab it was opened from, the app brought to the front -- shows it all the same.
-function awaitReturn(id) {
+function awaitReturn(path) {
   try {
-    localStorage.setItem(returnKey, JSON.stringify({ id, at: Date.now() }));
+    localStorage.setItem(returnKey, JSON.stringify({ path, at: Date.now() }));
   } catch (e) {
     // Without storage the return link still does it.
   }
@@ -447,7 +449,7 @@ function awaitReturn(id) {
 function pendingReturn() {
   try {
     const r = JSON.parse(localStorage.getItem(returnKey));
-    if (r && typeof r.id === "string" && Date.now() - r.at < 15 * 60000) return r.id;
+    if (r && typeof r.path === "string" && Date.now() - r.at < 15 * 60000) return r.path;
   } catch (e) {
     // Nothing usable kept.
   }
@@ -467,27 +469,27 @@ function showReturned(decision, still, first) {
   if (first) (details || p).scrollIntoView({ block: details ? "center" : "nearest" });
 }
 
-async function returned(id) {
-  if (returning === id) return;
-  returning = id;
+async function returned(path) {
+  if (returning === path) return;
+  returning = path;
   localStorage.removeItem(returnKey);
   const until = Date.now() + pollFor;
   try {
     for (let first = true; ; first = false) {
-      const decision = await api("GET", "decisions/" + encodeURIComponent(id));
+      const decision = await api("GET", path);
       const still = decision.status === "open" && Date.now() < until;
       if (decision.status !== "open") await refresh();
       showReturned(decision, still, first);
       if (!still) break;
       await new Promise((resolve) => setTimeout(resolve, pollEvery));
-      if (returning !== id) return;
+      if (returning !== path) return;
     }
   } catch (e) {
     // Signed out meanwhile: shown once signed in again.
-    if (e.message === "sign in again") awaitReturn(id);
+    if (e.message === "sign in again") awaitReturn(path);
     else showError(e);
   }
-  if (returning === id) returning = null;
+  if (returning === path) returning = null;
 }
 
 // A document as a ticket: what it is, its images large -- a barcode is scanned off the screen --
@@ -862,9 +864,9 @@ $("signout").addEventListener("click", async () => {
 // away an answer being written. Server-sent events replace this later.
 function refreshIfIdle() {
   if (!document.hidden) {
-    const id = pendingReturn();
-    if (id) {
-      returned(id);
+    const path = pendingReturn();
+    if (path) {
+      returned(path);
       return;
     }
   }
