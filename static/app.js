@@ -571,8 +571,10 @@ function filePanel(tab) {
     frame.className = renderer;
     frame.title = tab.label;
     frame.referrerPolicy = "no-referrer";
-    // HTML: no scripts, no forms, no popups, an origin of its own.
-    if (renderer === "html") frame.setAttribute("sandbox", "");
+    // HTML: no scripts, no forms, no popups. `allow-same-origin` only lets the service worker
+    // answer for the frame (with the token, or offline), which it does not for an opaque one;
+    // the file's own CSP sandbox still makes it an origin of its own, and nothing runs in it.
+    if (renderer === "html") frame.setAttribute("sandbox", "allow-same-origin");
     frame.src = file.url;
     // A PDF in a frame shows its first page only on some phones: the whole of it in a tab.
     return renderer === "pdf" ? [frame, fileButton(file)] : [frame];

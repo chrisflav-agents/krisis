@@ -296,13 +296,16 @@ dialog .meta {
 
 dialog .tabs {
   display: flex;
-  flex-wrap: wrap;
+  /* One row, scrolled sideways when the tabs are more than the screen is wide. */
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 0.25rem;
   margin: 1rem 0 0;
   border-bottom: 1px solid var(--line);
 }
 
 dialog .tabs button {
+  flex: none;
   min-height: 2.75rem;
   padding: 0.5rem 1rem;
   border: 1px solid var(--line);

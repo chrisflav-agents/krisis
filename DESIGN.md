@@ -117,7 +117,8 @@ style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'`: it runs nothi
 but images inline in it, and is an origin of its own, so even HTML or an SVG made to attack the
 page can do no more than look wrong; its own styles stay, so a mail looks as it was written. The
 page shows an image or an SVG as an `<img>`, which runs nothing anyway, and HTML in a frame
-sandboxed without scripts, forms or popups besides; plain text it sets as text. A PDF is served
+sandboxed without scripts, forms or popups besides (`allow-same-origin` alone, so that the
+service worker can answer for it); plain text it sets as text. A PDF is served
 without the sandbox, because browsers show PDFs with a built-in viewer that the sandbox turns
 off; it still goes out as exactly `application/pdf` after its first bytes are checked, with
 `frame-ancestors 'self'` as its whole CSP.
