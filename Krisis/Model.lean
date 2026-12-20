@@ -229,9 +229,11 @@ def Decision.toJson (d : Decision) : Json :=
     ("asked_at", d.askedAt), ("updated_at", d.updatedAt)]
 
 /-- An approval's link, with the way back to krisis once it is decided there: a `return` query
-    parameter naming `<publicOrigin>/#decision-<id>`, percent-encoded, after the link's own query
+    parameter naming `<publicOrigin>/?decision=<id>`, percent-encoded, after the link's own query
     and before its fragment. The page deciding it (kleis's approval page) sends the owner back
-    only to origins it is configured for. A link that already names a `return` keeps its own. -/
+    only to origins it is configured for, and keeps the return's path and query but not its
+    fragment: the decision is named in the query. A link that already names a `return` keeps
+    its own. -/
 def returnLink (link publicOrigin id : String) : String :=
   let (base, fragment) := match link.splitOn "#" with
     | [] => ("", "")
@@ -241,7 +243,7 @@ def returnLink (link publicOrigin id : String) : String :=
   else
     let sep := if query.isEmpty && !base.endsWith "?" then "?"
       else if base.endsWith "?" || base.endsWith "&" then "" else "&"
-    base ++ sep ++ "return=" ++ Encoding.percentEncode s!"{publicOrigin}/#decision-{id}" ++ fragment
+    base ++ sep ++ "return=" ++ Encoding.percentEncode s!"{publicOrigin}/?decision={id}" ++ fragment
 
 /-- A decision as the owner's page reads it: an approval's link to decide it at also leads back
     here (`decide_link`), when krisis knows where it is served. -/

@@ -23,3 +23,7 @@ jobs:
       - uses: leanprover/lean-action@24581d74d674803a25a81b10b059c5c0cdd344c6 # v1.6.2
         with:
           test: true
+
+      # The page's own logic that runs without a page: `node --test`.
+      - name: Page tests
+        run: node --test tests/*.test.js
