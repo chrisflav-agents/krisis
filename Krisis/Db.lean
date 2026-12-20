@@ -70,7 +70,25 @@ def schemaSql : String := "
     type TEXT NOT NULL,
     size INTEGER NOT NULL,
     data BLOB NOT NULL,
+    -- The tab's label, and `file` or `code`; NULL for a reusable file's, which has its own.
+    title TEXT,
+    kind TEXT,
+    -- The name of the agent's reusable file it shows (then `data` is empty), or NULL.
+    ref TEXT,
     PRIMARY KEY (document, name)
+  );
+  -- Files an agent keeps to show on many of its documents: a railcard's code.
+  CREATE TABLE IF NOT EXISTS reusable_file (
+    source TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    title TEXT,
+    kind TEXT NOT NULL,
+    expires INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, name)
   );
   -- The owner's sessions, by the SHA-256 of the cookie's token.
   CREATE TABLE IF NOT EXISTS session (
@@ -107,7 +125,7 @@ def schemaSql : String := "
   CREATE INDEX IF NOT EXISTS notice_pending ON notice (sent_at, deliver_at);
 "
 
-def schemaVersion : Nat := 3
+def schemaVersion : Nat := 4
 
 /-- What a database of an earlier version lacks: `CREATE TABLE IF NOT EXISTS` adds tables, not
     columns. -/
@@ -119,6 +137,11 @@ def migrate (db : Conn) : IO Unit := do
   if !cols.contains "urgent" then
     db.exec "ALTER TABLE notice ADD COLUMN source TEXT NOT NULL DEFAULT ''"
     db.exec "ALTER TABLE notice ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0"
+  let cols ← (← db query!"SELECT name FROM pragma_table_info('document_file')" as String).toArray
+  if !cols.contains "ref" then
+    db.exec "ALTER TABLE document_file ADD COLUMN title TEXT"
+    db.exec "ALTER TABLE document_file ADD COLUMN kind TEXT"
+    db.exec "ALTER TABLE document_file ADD COLUMN ref TEXT"
 
 def connect (path : System.FilePath) : IO Conn := do
   let db ← SQLite.openWith path .readWriteCreate (busyTimeoutMs := 10000)
@@ -321,12 +344,22 @@ private structure DocRow where
   updatedAt : Int64
 deriving SQLite.Row, Inhabited
 
-private def filesOf (db : Conn) (id : String) : IO (Array DocFile) := do
-  let rows ← (← db query!"SELECT name, type, size FROM document_file WHERE document = {id}
-    ORDER BY name" as (String × String × Int64)).toArray
-  pure (rows.map fun (name, type, size) => { name, type, size := size.toInt.toNat })
+/-- A document's files, in the order they were added; a reusable one as it now is, and only
+    until it expires. -/
+private def filesOf (db : Conn) (id : String) (now : Int) : IO (Array DocFile) := do
+  let rows ← (← db query!"SELECT f.name, coalesce(r.type, f.type), coalesce(r.size, f.size),
+      coalesce(f.title, r.title), coalesce(f.kind, r.kind, 'file'), f.ref
+    FROM document_file f JOIN document d ON d.id = f.document
+    LEFT JOIN reusable_file r ON r.source = d.source AND r.name = f.ref
+    WHERE f.document = {id}
+      AND (f.ref IS NULL OR (r.name IS NOT NULL AND (r.expires IS NULL OR r.expires > {i64 now})))
+    ORDER BY f.rowid"
+    as (String × String × Int64 × Option String × String × Option String)).toArray
+  pure (rows.map fun (name, type, size, title, kind, reusable) =>
+    { name, type, size := size.toInt.toNat, title, kind := (FileKind.ofName? kind).getD .file
+      reusable })
 
-private def DocRow.toDocument (db : Conn) (r : DocRow) : IO Document := do
+private def DocRow.toDocument (db : Conn) (now : Int) (r : DocRow) : IO Document := do
   let some kind := DocKind.ofName? r.kind | throw (IO.userError s!"{r.id}: unknown kind {r.kind}")
   let some status := DocStatus.ofName? r.status
     | throw (IO.userError s!"{r.id}: unknown status {r.status}")
@@ -337,21 +370,21 @@ private def DocRow.toDocument (db : Conn) (r : DocRow) : IO Document := do
     id := r.id, source := r.source, externalId := r.externalId
     pushed := { kind, title := r.title, note := r.note, place := r.place, origin := r.origin
                 links, starts := r.starts.toInt, ends := r.ends.map (·.toInt), remind }
-    files := ← filesOf db r.id
+    files := ← filesOf db r.id now
     revision := r.revision.toInt.toNat, status
     pushedAt := r.pushedAt.toInt, updatedAt := r.updatedAt.toInt }
 
-def getDoc? (db : Conn) (id : String) : IO (Option Document) := do
+def getDoc? (db : Conn) (id : String) (now : Int) : IO (Option Document) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
     starts, ends, remind, revision, status, pushed_at, updated_at FROM document WHERE id = {id}"
     as DocRow).toArray
-  rows[0]?.mapM (DocRow.toDocument db)
+  rows[0]?.mapM (DocRow.toDocument db now)
 
-def findDoc? (db : Conn) (source externalId : String) : IO (Option Document) := do
+def findDoc? (db : Conn) (source externalId : String) (now : Int) : IO (Option Document) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
     starts, ends, remind, revision, status, pushed_at, updated_at FROM document
     WHERE source = {source} AND external_id = {externalId}" as DocRow).toArray
-  rows[0]?.mapM (DocRow.toDocument db)
+  rows[0]?.mapM (DocRow.toDocument db now)
 
 /-- The most documents one agent may have on the list at once. -/
 def maxShownPerSource : Nat := 50
@@ -368,13 +401,16 @@ private def shownOf (db : Conn) (source : String) (now : Int) : IO Nat := do
     WHERE source = {source} AND status = 'active' AND hide_at > {i64 now}" as Int64).toArray
   pure n[0]!.toInt.toNat
 
-/-- How many bytes of files an agent keeps, but for the one file named. -/
+/-- How many bytes of files an agent keeps, its reusable ones included, but for the one file
+    named: a document's (`id`, `name`), or a reusable one (`"" `, `name`). -/
 private def bytesOf (db : Conn) (source id name : String) : IO Nat := do
   let n ← (← db query!"SELECT coalesce(sum(f.size), 0) FROM document_file f
     JOIN document d ON d.id = f.document
     WHERE d.source = {source} AND NOT (f.document = {id} AND f.name = {name})"
     as Int64).toArray
-  pure n[0]!.toInt.toNat
+  let r ← (← db query!"SELECT coalesce(sum(size), 0) FROM reusable_file
+    WHERE source = {source} AND NOT ({id} = '' AND name = {name})" as Int64).toArray
+  pure (n[0]!.toInt.toNat + r[0]!.toInt.toNat)
 
 /-- What pushing came to. -/
 inductive Pushing where
@@ -394,7 +430,7 @@ def push (db : Conn) (source externalId : String) (p : Pushed) (now : Int) : IO 
   withTransaction db do
     let links := (Json.arr (p.links.map DocLink.toJson)).compress
     let remind := (toJson p.remind).compress
-    match ← findDoc? db source externalId with
+    match ← findDoc? db source externalId now with
     | none =>
       if p.hideAt ≤ now then return .past
       if (← shownOf db source now) ≥ maxShownPerSource then return .full
@@ -435,44 +471,105 @@ private def touch (db : Conn) (id : String) (now : Int) : IO Unit :=
 /-- Take a document back, for good; its files go with it. -/
 def withdrawDoc (db : Conn) (source externalId : String) (now : Int) : IO DocOutcome :=
   withTransaction db do
-    let some d ← findDoc? db source externalId | return .notFound
+    let some d ← findDoc? db source externalId now | return .notFound
     if d.status == .withdrawn then return .conflict d "it is withdrawn already"
     db exec!"DELETE FROM document_file WHERE document = {d.id}"
     db exec!"UPDATE document SET status = 'withdrawn', updated_at = {i64 now} WHERE id = {d.id}"
     return .ok { d with status := .withdrawn, files := #[], updatedAt := now }
 
-/-- Delete the files of documents that have been off the list for `keepFilesSeconds`. It goes
-    through the files, of which there are few, not the documents, which only ever grow. -/
-def purgeFiles (db : Conn) (now : Int) : IO Unit :=
+/-- Documents showing a reusable file that is about to go take the next revision, and stop
+    showing it. -/
+private def dropReferences (db : Conn) (source name : String) (now : Int) : IO Unit := do
+  db exec!"UPDATE document SET revision = revision + 1, updated_at = {i64 now}
+    WHERE source = {source} AND id IN (SELECT document FROM document_file WHERE ref = {name})"
+  db exec!"DELETE FROM document_file WHERE ref = {name}
+    AND document IN (SELECT id FROM document WHERE source = {source})"
+
+/-- Delete the files of documents that have been off the list for `keepFilesSeconds`, and
+    reusable files that have expired. It goes through the files, of which there are few, not the
+    documents, which only ever grow. -/
+def purgeFiles (db : Conn) (now : Int) : IO Unit := do
   db exec!"DELETE FROM document_file WHERE (SELECT hide_at FROM document
     WHERE id = document_file.document) <= {i64 (now - keepFilesSeconds)}"
+  let expired ← (← db query!"SELECT source, name FROM reusable_file WHERE expires <= {i64 now}"
+    as (String × String)).toArray
+  for (source, name) in expired do
+    dropReferences db source name now
+    db exec!"DELETE FROM reusable_file WHERE source = {source} AND name = {name}"
 
-/-- Add a file to a document on the list, or replace the one of that name. The type and bytes
-    are checked by the caller (`checkFile`). -/
+/-- The checks a file must pass to be added to a document: it is on the list, and has room. -/
+private def admitFile (d : Document) (name : String) (now : Int) : Option String :=
+  if d.status == .withdrawn then some "it is withdrawn"
+  else if !d.shown now then some "it is off the list"
+  else if !d.files.any (·.name == name) && d.files.size ≥ maxFiles then
+    some s!"a document has at most {maxFiles} files"
+  else none
+
+/-- Add a file to a document on the list, or replace the one of that name. The type, bytes and
+    description are checked by the caller (`checkFile`, `FileMeta.validate`). -/
 def putFile (db : Conn) (source externalId name type : String) (bytes : ByteArray) (now : Int)
-    (maxBytes : Nat := maxBytesPerSource) : IO DocOutcome := withTransaction db do
+    (info : FileMeta := {}) (maxBytes : Nat := maxBytesPerSource) : IO DocOutcome :=
+  withTransaction db do
   -- Files of past documents count against `maxBytes` only until they are purged.
   purgeFiles db now
-  let some d ← findDoc? db source externalId | return .notFound
-  if d.status == .withdrawn then return .conflict d "it is withdrawn"
-  if !d.shown now then return .conflict d "it is off the list"
-  if !d.files.any (·.name == name) && d.files.size ≥ maxFiles then
-    return .conflict d s!"a document has at most {maxFiles} files"
+  let some d ← findDoc? db source externalId now | return .notFound
+  if let some why := admitFile d name now then return .conflict d why
   if (← bytesOf db source d.id name) + bytes.size > maxBytes then return .full
-  db exec!"INSERT INTO document_file (document, name, type, size, data)
-    VALUES ({d.id}, {name}, {type}, {Int64.ofNat bytes.size}, {bytes})
+  db exec!"INSERT INTO document_file (document, name, type, size, data, title, kind, ref)
+    VALUES ({d.id}, {name}, {type}, {Int64.ofNat bytes.size}, {bytes}, {info.title},
+      {info.kind.name}, NULL)
     ON CONFLICT (document, name) DO UPDATE SET type = excluded.type, size = excluded.size,
-      data = excluded.data"
+      data = excluded.data, title = excluded.title, kind = excluded.kind, ref = NULL"
   touch db d.id now
-  return .ok (← getDoc? db d.id).get!
+  return .ok (← getDoc? db d.id now).get!
+
+/-- What showing a reusable file on a document came to. -/
+inductive RefOutcome where
+  | doc (o : DocOutcome)
+  /-- The agent keeps no reusable file of that name (or it has expired). -/
+  | noReusable
+  /-- The description does not fit the file, e.g. a PDF as a scan code. -/
+  | invalid (why : String)
+
+/-- Show the agent's reusable file `ref` on a document, as its file `name`. The description, if
+    given, is the document's own; else the reusable file's is shown. -/
+def putRef (db : Conn) (source externalId name ref : String) (info : Option FileMeta)
+    (now : Int) : IO RefOutcome := withTransaction db do
+  purgeFiles db now
+  let some d ← findDoc? db source externalId now | return .doc .notFound
+  let types ← (← db query!"SELECT type FROM reusable_file WHERE source = {source} AND name = {ref}"
+    as String).toArray
+  let some type := types[0]? | return .noReusable
+  if let some i := info then
+    if let .error e := i.validate type then return .invalid e
+  if let some why := admitFile d name now then return .doc (.conflict d why)
+  db exec!"INSERT INTO document_file (document, name, type, size, data, title, kind, ref)
+    VALUES ({d.id}, {name}, {type}, 0, {ByteArray.empty}, {info.bind (·.title)},
+      {info.map (·.kind.name)}, {ref})
+    ON CONFLICT (document, name) DO UPDATE SET type = excluded.type, size = 0,
+      data = excluded.data, title = excluded.title, kind = excluded.kind, ref = excluded.ref"
+  touch db d.id now
+  return .doc (.ok (← getDoc? db d.id now).get!)
+
+/-- Change how a document's file is described: its tab's label, whether it is a scan code. -/
+def describeFile (db : Conn) (source externalId name : String) (info : FileMeta) (now : Int) :
+    IO RefOutcome := withTransaction db do
+  let some d ← findDoc? db source externalId now | return .doc .notFound
+  let some f := d.files.find? (·.name == name) | return .doc .notFound
+  if let .error e := info.validate f.type then return .invalid e
+  if d.status == .withdrawn then return .doc (.conflict d "it is withdrawn")
+  db exec!"UPDATE document_file SET title = {info.title}, kind = {info.kind.name}
+    WHERE document = {d.id} AND name = {name}"
+  touch db d.id now
+  return .doc (.ok (← getDoc? db d.id now).get!)
 
 def deleteFile (db : Conn) (source externalId name : String) (now : Int) : IO DocOutcome :=
   withTransaction db do
-    let some d ← findDoc? db source externalId | return .notFound
+    let some d ← findDoc? db source externalId now | return .notFound
     if !d.files.any (·.name == name) then return .notFound
     db exec!"DELETE FROM document_file WHERE document = {d.id} AND name = {name}"
     touch db d.id now
-    return .ok (← getDoc? db d.id).get!
+    return .ok (← getDoc? db d.id now).get!
 
 /-- What the owner will need: active documents not yet past, soonest first. -/
 def upcoming (db : Conn) (now : Int) : IO (Array Document) := do
@@ -480,23 +577,85 @@ def upcoming (db : Conn) (now : Int) : IO (Array Document) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
     starts, ends, remind, revision, status, pushed_at, updated_at FROM document
     WHERE status = 'active' AND hide_at > {i64 now} ORDER BY starts, pushed_at" as DocRow).toArray
-  rows.mapM (DocRow.toDocument db)
+  rows.mapM (DocRow.toDocument db now)
 
 /-- An agent's own documents, newest first, past and withdrawn ones included. -/
-def docsOfSource (db : Conn) (source : String) (limit : Nat := 200) : IO (Array Document) := do
+def docsOfSource (db : Conn) (source : String) (now : Int) (limit : Nat := 200) : IO (Array Document) := do
   let rows ← (← db query!"SELECT id, source, external_id, kind, title, note, place, origin, links,
     starts, ends, remind, revision, status, pushed_at, updated_at FROM document
     WHERE source = {source} ORDER BY pushed_at DESC, rowid DESC LIMIT {Int64.ofNat limit}"
     as DocRow).toArray
-  rows.mapM (DocRow.toDocument db)
+  rows.mapM (DocRow.toDocument db now)
 
-/-- A file of an active document, for the owner: its type and bytes. -/
-def fileOf? (db : Conn) (id name : String) : IO (Option (String × ByteArray)) := do
-  let rows ← (← db query!"SELECT f.type, f.data FROM document_file f
-    JOIN document d ON d.id = f.document
-    WHERE f.document = {id} AND f.name = {name} AND d.status = 'active'"
+/-- A file of an active document, for the owner: its type and bytes; a reusable one's as it
+    now is, unless it has expired. -/
+def fileOf? (db : Conn) (id name : String) (now : Int) : IO (Option (String × ByteArray)) := do
+  let rows ← (← db query!"SELECT coalesce(r.type, f.type),
+      CASE WHEN f.ref IS NULL THEN f.data ELSE r.data END
+    FROM document_file f JOIN document d ON d.id = f.document
+    LEFT JOIN reusable_file r ON r.source = d.source AND r.name = f.ref
+    WHERE f.document = {id} AND f.name = {name} AND d.status = 'active'
+      AND (f.ref IS NULL OR (r.name IS NOT NULL AND (r.expires IS NULL OR r.expires > {i64 now})))"
     as (String × ByteArray)).toArray
   pure rows[0]?
+
+/-! ## Reusable files -/
+
+private def reusableRows (db : Conn) (source : String) (name : Option String) :
+    IO (Array Reusable) := do
+  let rows ← (← db query!"SELECT name, type, size, title, kind, expires, updated_at
+    FROM reusable_file WHERE source = {source} AND ({name} IS NULL OR name = {name})
+    ORDER BY name"
+    as (String × String × Int64 × Option String × String × Option Int64 × Int64)).toArray
+  pure (rows.map fun (name, type, size, title, kind, expires, updatedAt) =>
+    { name, type, size := size.toInt.toNat
+      info := { title, kind := (FileKind.ofName? kind).getD .file }
+      expires := expires.map (·.toInt), updatedAt := updatedAt.toInt })
+
+/-- An agent's reusable files, by name; expired ones are gone. -/
+def reusableOf (db : Conn) (source : String) (now : Int) : IO (Array Reusable) := do
+  purgeFiles db now
+  reusableRows db source none
+
+def findReusable? (db : Conn) (source name : String) (now : Int) : IO (Option Reusable) := do
+  purgeFiles db now
+  return (← reusableRows db source (some name))[0]?
+
+/-- What keeping a reusable file came to. -/
+inductive KeepOutcome where
+  | ok (r : Reusable)
+  /-- The agent keeps `maxReusable` of them already. -/
+  | tooMany
+  /-- The agent keeps `maxBytesPerSource` of files already. -/
+  | full
+
+/-- Keep a reusable file, or replace the one of that name: every document showing it shows the
+    new one, at its next revision. -/
+def putReusable (db : Conn) (source name type : String) (bytes : ByteArray) (info : FileMeta)
+    (expires : Option Int) (now : Int) (maxBytes : Nat := maxBytesPerSource) :
+    IO KeepOutcome := withTransaction db do
+  purgeFiles db now
+  let kept ← reusableRows db source none
+  if !kept.any (·.name == name) && kept.size ≥ maxReusable then return .tooMany
+  if (← bytesOf db source "" name) + bytes.size > maxBytes then return .full
+  db exec!"INSERT INTO reusable_file (source, name, type, size, data, title, kind, expires,
+      updated_at)
+    VALUES ({source}, {name}, {type}, {Int64.ofNat bytes.size}, {bytes}, {info.title},
+      {info.kind.name}, {expires.map i64}, {i64 now})
+    ON CONFLICT (source, name) DO UPDATE SET type = excluded.type, size = excluded.size,
+      data = excluded.data, title = excluded.title, kind = excluded.kind,
+      expires = excluded.expires, updated_at = excluded.updated_at"
+  db exec!"UPDATE document SET revision = revision + 1, updated_at = {i64 now}
+    WHERE source = {source} AND id IN (SELECT document FROM document_file WHERE ref = {name})"
+  return .ok (← reusableRows db source (some name))[0]!
+
+/-- Delete a reusable file; the documents showing it stop showing it. -/
+def deleteReusable (db : Conn) (source name : String) (now : Int) : IO Bool :=
+  withTransaction db do
+    if (← reusableRows db source (some name)).isEmpty then return false
+    dropReferences db source name now
+    db exec!"DELETE FROM reusable_file WHERE source = {source} AND name = {name}"
+    return true
 
 /-! ## Sessions -/
 

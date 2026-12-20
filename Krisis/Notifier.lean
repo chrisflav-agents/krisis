@@ -47,7 +47,7 @@ def collect (db : Db.Conn) (now : Int) : IO (Array Notify.DueNotice × Array Str
         let d ← Db.get? db ref
         pure (d.filter (·.status == .open) |>.map .decision)
       | kind :: _ :: starts :: _ => do
-        let d ← Db.getDoc? db ref
+        let d ← Db.getDoc? db ref now
         pure <| d.filter (fun d => d.shown now && toString d.pushed.starts == starts &&
           (kind == "pin" || now < d.pushed.starts)) |>.map (.document · (kind == "pin"))
       | _ => pure none

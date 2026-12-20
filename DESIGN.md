@@ -85,8 +85,8 @@ looks. Telling it sooner is for later; polling first.
 - It installs as an app on a phone (a web app manifest and a service worker: Chrome on Android,
   Safari from iOS 16.4 by Add to Home Screen) and notifies the owner's devices (§9). Without a
   network it still shows what is upcoming, with the files, as the device last saw it; the list
-  of decisions needs the network. A document opens as its ticket, its images as large as the
-  screen allows.
+  of decisions needs the network. A document opens as its ticket, its files shown in place (§7):
+  one tab each when it has several, the first open, a scan code as large as the screen allows.
 - The owner signs in through an OpenID Connect provider: krisis keeps no password. Where there
   is no provider, the owner is a token the page asks for once and keeps in the browser.
 - Later: the page updates when the list changes (server-sent events), and a count for a badge
@@ -99,23 +99,46 @@ titles and options; no control characters, and none of the invisible or directio
 that make text show something other than what it says. An agent can only add to the list —
 at most 50 open at once — and take back its own; only the owner answers.
 
-A document is bounded the same way: its links are `https`, and its files are of four types,
-each checked by its first bytes, served as exactly that type and never as a page of krisis's.
-An agent has at most 50 documents on the list, 5 files of 10 MiB each to a document, and
-200 MiB of files over all its documents. A new document must not be past already, and one moved
-back onto the list must find a place there, so moving documents into the past and back does not
-get round the 50; files go only onto documents on the list. An image or pass is served with
-`Content-Security-Policy: sandbox; default-src 'none'`, so even one that slipped through runs
-nothing and loads nothing. A PDF is served without it, because browsers show PDFs with a
-built-in viewer that the sandbox turns off; it still goes out as exactly `application/pdf` after
-its first bytes are checked, with `nosniff`, never in a frame, and without a referrer.
+A document is bounded the same way: its links are `https`, and its files are of seven types,
+served as exactly that type and never as a page of krisis's. What a file is, is read off its
+bytes rather than taken from the agent: a PDF, a PNG, a JPEG or an Apple Wallet pass by its first
+bytes, whatever type the agent names (it may name none); plain text, HTML or an SVG image only as
+the agent names it, and only if it is UTF-8 text without control characters (an SVG with an
+`<svg` in it), since bytes do not tell plain text from HTML. An agent has at most 50 documents on
+the list, 5 files of 10 MiB each to a document, 20 reusable files of 10 MiB each, and 200 MiB of
+files over all its documents and reusable files. A new document must not be past already, and
+one moved back onto the list must find a place there, so moving documents into the past and back
+does not get round the 50; files go only onto documents on the list.
+
+Every file goes out with `X-Content-Type-Options: nosniff`, without a referrer, framed by
+krisis's own page at most (`X-Frame-Options: SAMEORIGIN`, `frame-ancestors 'self'`), which shows
+it in place. Any but a PDF is served with `Content-Security-Policy: sandbox; default-src 'none';
+style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'`: it runs nothing, loads nothing
+but images inline in it, and is an origin of its own, so even HTML or an SVG made to attack the
+page can do no more than look wrong; its own styles stay, so a mail looks as it was written. The
+page shows an image or an SVG as an `<img>`, which runs nothing anyway, and HTML in a frame
+sandboxed without scripts, forms or popups besides (`allow-same-origin` alone, so that the
+service worker can answer for it); plain text it sets as text. A PDF is served
+without the sandbox, because browsers show PDFs with a built-in viewer that the sandbox turns
+off; it still goes out as exactly `application/pdf` after its first bytes are checked, with
+`frame-ancestors 'self'` as its whole CSP.
+
+Signed in with a token, the page opens a file in a tab one of two ways. A PDF or a wallet pass
+it fetches with the token and opens from memory (a `blob:` URL). That URL is krisis's own origin
+and keeps none of the file's headers, so nothing else is ever opened that way: HTML, an SVG or
+text opened from memory could run as krisis itself. Every other file the page opens at its URL,
+which the service worker answers with the token and the server's headers, the sandbox among
+them. No tab the page opens gets it as its opener. The service worker sends the token with what
+krisis's pages fetch and with their frames (only krisis's pages may frame a file, and browsers
+keep other sites' frames from its caches), but with a tab only when the page has told it, just
+before, that it opens that file: a link on another site to a file's URL gets no token.
 
 An approval is shown with krisis's own words about a security key, so it is the one thing that
 must not come from just anyone: an asker lists approvals only if the configuration gives it an
 `approvalOrigin`, and only with links under it. Agents ask questions. Approvals are never
 decided here, so a compromised krisis can mislead but cannot approve.
 
-The page is three fixed files; no request path is ever joined onto a directory.
+The page is a fixed list of files; no request path is ever joined onto a directory.
 
 Signing in is the authorization code flow with PKCE. `/login` makes a fresh `state`, `nonce`
 and code verifier and keeps them in the browser, in an `HttpOnly` cookie for ten minutes, so
@@ -147,11 +170,15 @@ An asker — its name is the `source` of what it asks:
 | `GET /api/asked` | its own, newest first |
 | `PUT /api/asked` | `{"open": [external ids]}`: everything else of its that is open is resolved |
 | `PUT /api/documents/<external_id>` | push a document, or push it again to update it (§7) |
-| `PUT /api/documents/<external_id>/files/<name>` | add or replace a file: the bytes, with their `Content-Type` |
+| `PUT /api/documents/<external_id>/files/<name>` | add or replace a file: the bytes, with their `Content-Type`, and `?title=…&kind=code` if it has a title or is a scan code; or, as JSON, `{"reusable": "<name>"}` (with a `title` and `kind` of its own, if it should not show the reusable file's), or `{"title", "kind"}` alone to describe the file of that name anew, what is left out back to none and `file` |
 | `DELETE /api/documents/<external_id>/files/<name>` | remove a file |
 | `GET /api/documents/<external_id>` | one of its documents, `shown` saying whether the owner sees it |
 | `DELETE /api/documents/<external_id>` | withdraw, for good; its files are deleted |
 | `GET /api/documents` | its own, newest first, past and withdrawn ones included |
+| `PUT /api/files/<name>` | keep a reusable file, or replace it everywhere it is shown: the bytes, with their `Content-Type`, and `?title=…&kind=code&expires=<seconds since 1970>` as wanted (§7) |
+| `GET /api/files` | its reusable files, by name |
+| `GET /api/files/<name>` | one of them, without its bytes |
+| `DELETE /api/files/<name>` | delete it; the documents showing it no longer do |
 
 The owner:
 
@@ -195,7 +222,7 @@ to add it to the wallet, open the PDF or join the meeting.
 | `note` | plain text: seat, booking code, what to bring |
 | `origin` | where the agent found it, one line: a mail's Message-ID, a notification's id |
 | `links` | up to 10 of `{"kind", "url", "label"?, "passcode"?}`, each `https` |
-| `files` | up to 5, uploaded on their own: PDF, PNG, JPEG or an Apple Wallet `.pkpass` |
+| `files` | up to 5, uploaded on their own, or the agent's reusable files (below): PDF, PNG, JPEG, SVG, plain text, HTML or an Apple Wallet `.pkpass`; each has a `name`, `type`, `size`, `title`, `kind` (`file`, or `code` for a scan code), `reusable` (the reusable file it shows) and `url` |
 | `remind` | seconds before `starts` the owner wants to hear of it (§9); none: the owner's lead time for the kind |
 | `status` | `active` or `withdrawn` |
 | `revision` | bumped whenever it changes, its files included |
@@ -235,6 +262,42 @@ curl -X PUT "$K/api/documents/db-ice597-2026-12-21/files/ticket.pdf" \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/pdf' \
   --data-binary @ticket.pdf
 ```
+
+**Files, shown.** The owner opens a document as its ticket and sees its files there rather than
+as downloads: one tab for each file the page can show, in the order the files were added, the
+first open; each tab is labelled by the file's `title`, else "PDF", "Text" or "Mail" for those
+types, else its name without the extension. An image is shown as large as the page; a PDF in the
+browser's own viewer, in a frame, with a button to open it whole (a phone may show only a frame's
+first page); plain text as text; HTML in a sandboxed frame. A wallet pass stays a button. Which
+file gets which, and the tabs' labels, is `static/files.js`, tested with `node --test`.
+
+**Scan codes.** A QR, Aztec or PDF417 code is an image (PNG, JPEG or SVG) the agent marks
+`kind: "code"`: it is shown centred, as large as the screen allows, black on white with a quiet
+zone around it in a dark theme too, scaled without smoothing, and the page keeps the screen on
+while it is shown (the Screen Wake Lock API, where the browser has it). No page can turn up the
+brightness; a line under the code says so. krisis does not draw codes from a payload: the agent
+sends the image it has, as the issuer drew it.
+
+**Reusable files.** A file an agent needs on many documents — a railcard's code with every train
+ticket — is kept once (`PUT /api/files/<name>`), with a title, a kind and, if it has one, when it
+`expires`, at most three years ahead. A document shows it under a name of its own by reference
+(`{"reusable": "<name>"}`), with its own title and kind if given, else the reusable file's. It is
+the agent's alone: no other agent's document can show it, or read, replace or delete it.
+Replacing it replaces it on every document showing it, each at its next revision; deleting it,
+or its expiring, takes it off them. It counts once against the agent's bytes, as one of the
+document's 5 files where it is shown.
+
+```sh
+curl -X PUT "$K/api/files/bahncard?title=BahnCard&kind=code&expires=1830297600" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @bahncard.png
+curl -X PUT "$K/api/documents/db-ice597-2026-12-21/files/ticket.png?title=Ticket&kind=code" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @aztec.png
+curl -X PUT "$K/api/documents/db-ice597-2026-12-21/files/bahncard" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"reusable": "bahncard"}'
+```
+
+A title is one line of plain text, up to 40 characters, percent-encoded in the query.
 
 A meeting's link: `{"kind": "meeting", "url": "https://teams.microsoft.com/l/meetup-join/…",
 "passcode": "a1B2c3"}`. Each answers with the document as it now stands; a file's `url` is where

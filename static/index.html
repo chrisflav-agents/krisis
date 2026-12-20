@@ -12,6 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
   <script src="/return.js" defer></script>
+  <script src="/files.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -114,7 +115,10 @@
     </div>
     <p class="meta when"></p>
     <p class="meta place" hidden></p>
-    <div class="images"></div>
+    <div class="tabs" role="tablist" aria-label="Files" hidden></div>
+    <div class="panel" role="tabpanel" hidden></div>
+    <p class="meta hint" hidden>The screen stays on while the code is shown; turn its brightness
+      up to scan it, which a page cannot do.</p>
     <div class="actions"></div>
     <p class="body note"></p>
     <button class="close" type="button">Close</button>

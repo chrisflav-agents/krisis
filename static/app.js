@@ -194,22 +194,34 @@ function button(text, cls) {
   return a;
 }
 
-// A file is krisis's own: signed in, the session cookie goes with the link; with a token, the
-// file is fetched with it and opened from memory. The tab is opened at the tap, before the
-// fetch, so that no popup blocker stops it.
+// A file is krisis's own. A PDF or a wallet pass, with a token, is fetched with it and opened
+// from memory; anything else is opened at its URL, which the service worker answers with the
+// token, having been told first that the page opens it (see `openingFor`). The tab is opened at
+// the tap, before the fetch, so that no popup blocker stops it, and it is not given the page as
+// its opener.
 function fileButton(file) {
+  const name = file.title || file.name;
   const text = file.type === "application/vnd.apple.pkpass" ? "Add to Apple Wallet"
-    : file.type === "application/pdf" ? "Open " + file.name : "Show " + file.name;
+    : file.type === "application/pdf" ? "Open " + name : "Show " + name;
   const a = button(text, file.type === "application/vnd.apple.pkpass" ? "wallet" : "file");
   a.href = file.url;
   a.addEventListener("click", async (event) => {
-    if (!token()) return;
     event.preventDefault();
     const tab = window.open("", "_blank");
+    if (tab) tab.opener = null;
     try {
-      const res = await fetch(file.url, { headers: { Authorization: "Bearer " + token() } });
-      if (!res.ok) throw new Error("the file is gone");
-      const url = URL.createObjectURL(await res.blob());
+      let url = file.url;
+      if (openingFor(file, !!token()) === "blob") {
+        const res = await fetch(file.url, { headers: { Authorization: "Bearer " + token() } });
+        if (!res.ok) throw new Error("the file is gone");
+        // Only what the listing promised, as that type: the file may have been replaced since,
+        // and a blob takes the origin of this page, without the file's own CSP sandbox.
+        const type = blobTypeOf(res.headers.get("Content-Type"));
+        if (type === null || type !== blobTypeOf(file.type)) throw new Error("the file has changed; reload");
+        url = URL.createObjectURL(new Blob([await res.arrayBuffer()], { type }));
+      } else {
+        await announceOpening(file.url);
+      }
       if (tab) tab.location = url;
       else window.location = url;
     } catch (e) {
@@ -218,6 +230,20 @@ function fileButton(file) {
     }
   });
   return a;
+}
+
+// Tell the service worker that the page is about to open `url` in a tab: only then does it send
+// the token with that navigation, which a link elsewhere could equally start. Waits for its
+// answer, a second at most.
+function announceOpening(url) {
+  const worker = "serviceWorker" in navigator && navigator.serviceWorker.controller;
+  if (!worker) return Promise.resolve();
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => resolve();
+    setTimeout(resolve, 1000);
+    worker.postMessage({ opening: new URL(url, location.href).pathname }, [channel.port2]);
+  });
 }
 
 function passcode(code) {
@@ -273,7 +299,7 @@ function groupOf(doc) {
   return "Later";
 }
 
-function fillActions(actions, doc) {
+function fillActions(actions, doc, files = doc.files) {
   // A pass first: on the way, adding it to the wallet is what is wanted most.
   const links = [...doc.links].sort((a, b) => (b.kind === "wallet") - (a.kind === "wallet"));
   for (const link of links) {
@@ -283,7 +309,7 @@ function fillActions(actions, doc) {
     actions.append(a);
     if (link.passcode) actions.append(passcode(link.passcode));
   }
-  for (const file of doc.files) actions.append(fileButton(file));
+  for (const file of files) actions.append(fileButton(file));
 }
 
 function renderDocument(doc) {
@@ -492,8 +518,10 @@ async function returned(path) {
   if (returning === path) returning = null;
 }
 
-// A document as a ticket: what it is, its images large -- a barcode is scanned off the screen --
-// and its buttons. Its files come from the device when they are kept there.
+// A document as a ticket: what it is, its files shown in place, one tab each, the first open --
+// a scan code large, to be scanned off the screen -- and its buttons. Its files come from the
+// device when they are kept there (the service worker answers for them, with the token if the
+// page signs in with one).
 function openTicket(doc) {
   const t = $("ticket");
   t.querySelector(".kind").textContent = doc.kind;
@@ -502,22 +530,121 @@ function openTicket(doc) {
   t.querySelector(".place").textContent = doc.place;
   t.querySelector(".place").hidden = !doc.place;
   t.querySelector(".note").textContent = doc.note;
-  const images = doc.files.filter((f) => f.type === "image/png" || f.type === "image/jpeg")
-    .map((f) => {
-      const img = document.createElement("img");
-      img.src = f.url;
-      img.alt = f.name;
-      return img;
+  const { tabs, buttons } = tabsFor(doc.files);
+  const list = t.querySelector(".tabs");
+  list.replaceChildren(...tabs.map((tab, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    b.textContent = tab.label;
+    b.addEventListener("click", () => showTab(tabs, i));
+    b.addEventListener("keydown", (event) => {
+      const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+      if (!step) return;
+      const next = (i + step + tabs.length) % tabs.length;
+      showTab(tabs, next);
+      list.children[next].focus();
     });
-  t.querySelector(".images").replaceChildren(...images);
+    return b;
+  }));
+  // One file needs no tabs.
+  list.hidden = tabs.length < 2;
+  t.querySelector(".panel").hidden = tabs.length === 0;
+  if (tabs.length) showTab(tabs, 0);
+  else {
+    t.querySelector(".panel").replaceChildren();
+    keepAwake(false);
+  }
   const actions = t.querySelector(".actions");
   actions.replaceChildren();
-  fillActions(actions, doc);
+  fillActions(actions, doc, buttons);
   if (!t.open) t.showModal();
 }
 
+function showTab(tabs, index) {
+  const t = $("ticket");
+  [...t.querySelector(".tabs").children].forEach((b, i) => {
+    b.setAttribute("aria-selected", String(i === index));
+    b.tabIndex = i === index ? 0 : -1;
+  });
+  const tab = tabs[index];
+  t.querySelector(".panel").replaceChildren(...filePanel(tab));
+  t.querySelector(".panel").setAttribute("aria-label", tab.label);
+  const code = tab.renderer === "code";
+  t.querySelector(".hint").hidden = !code;
+  keepAwake(code);
+}
+
+// What shows a file in place: nothing of it is ever set as markup of the page's. An image runs
+// nothing in an <img>; a frame shows a PDF in the browser's own viewer, or HTML sandboxed, both
+// served as exactly their type, HTML with a CSP sandbox besides.
+function filePanel(tab) {
+  const { file, renderer } = tab;
+  if (renderer === "code" || renderer === "image") {
+    const img = document.createElement("img");
+    img.src = file.url;
+    img.alt = tab.label;
+    img.className = renderer;
+    if (renderer === "image") return [img];
+    const ground = document.createElement("div");
+    ground.className = "code-ground";
+    ground.append(img);
+    return [ground];
+  }
+  if (renderer === "pdf" || renderer === "html") {
+    const frame = document.createElement("iframe");
+    frame.className = renderer;
+    frame.title = tab.label;
+    frame.referrerPolicy = "no-referrer";
+    // HTML: no scripts, no forms, no popups. `allow-same-origin` only lets the service worker
+    // answer for the frame (with the token, or offline), which it does not for an opaque one;
+    // the file's own CSP sandbox still makes it an origin of its own, and nothing runs in it.
+    if (renderer === "html") frame.setAttribute("sandbox", "allow-same-origin");
+    frame.src = file.url;
+    // A PDF in a frame shows its first page only on some phones: the whole of it in a tab.
+    return renderer === "pdf" ? [frame, fileButton(file)] : [frame];
+  }
+  const pre = document.createElement("pre");
+  pre.className = "text";
+  pre.textContent = "…";
+  const headers = token() ? { Authorization: "Bearer " + token() } : {};
+  fetch(file.url, { headers })
+    .then((res) => (res.ok ? res.text() : Promise.reject(new Error(res.status))))
+    .then((text) => { pre.textContent = text; })
+    .catch(() => { pre.textContent = "The file could not be loaded."; });
+  return [pre];
+}
+
+// The screen kept on while a code is shown, where the browser can (the Screen Wake Lock API);
+// the browser lets go of it when the page is hidden, so it is asked for again when it is back.
+let wakeLock = null;
+let wantAwake = false;
+
+async function keepAwake(on) {
+  wantAwake = on;
+  if (!on) {
+    if (wakeLock) wakeLock.release().catch(() => {});
+    wakeLock = null;
+    return;
+  }
+  if (!("wakeLock" in navigator) || (wakeLock && !wakeLock.released)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    if (!wantAwake) keepAwake(false);
+  } catch (e) {
+    // Not allowed now (hidden, low battery): the hint still says what to do.
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && wantAwake && $("ticket").open) keepAwake(true);
+});
+
 $("ticket").querySelector(".close").addEventListener("click", () => $("ticket").close());
 $("ticket").addEventListener("close", () => {
+  keepAwake(false);
+  // A frame of a closed ticket shows nothing and should hold nothing.
+  $("ticket").querySelector(".panel").replaceChildren();
   if (location.hash.startsWith("#document=")) history.replaceState(null, "", location.pathname);
 });
 

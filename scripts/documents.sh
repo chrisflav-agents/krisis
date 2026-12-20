@@ -58,6 +58,38 @@ curl -s -D "$dir/h" -o "$dir/got.pdf" -H 'Authorization: Bearer owner-token' "$K
 expect "and opens the PDF" "" "$(cmp "$dir/ticket.pdf" "$dir/got.pdf" 2>&1)"
 expect "as a PDF" 1 "$(grep -ci '^content-type: application/pdf' "$dir/h")"
 
+expect "served with nosniff" 1 "$(grep -ci '^x-content-type-options: nosniff' "$dir/h")"
+expect "framed by the page alone" 1 "$(grep -ci "^content-security-policy: frame-ancestors 'self'" "$dir/h")"
+
+# A scan code, titled, and a reusable file shown beside it.
+printf '\x89PNG\r\n\x1a\n a code' > "$dir/code.png"
+expect "a scan code, titled" 200 "$(code -X PUT \
+  "$K/api/documents/db-ice597-2026-12-21/files/ticket.png?title=Fahrkarte%20f%C3%BCr%20Bonn&kind=code" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @"$dir/code.png")"
+expect "a reusable BahnCard" 200 "$(code -X PUT \
+  "$K/api/files/bahncard?title=BahnCard&kind=code&expires=$(( starts + 86400 ))" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @"$dir/code.png")"
+expect "shown on the ticket" 200 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21/files/bahncard" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"reusable": "bahncard"}')"
+up=$(curl -s -H 'Authorization: Bearer owner-token' "$K/api/upcoming")
+expect "the files in order, titled" 'PDF|Fahrkarte für Bonn:code|BahnCard:code' \
+  "$(printf %s "$up" | python3 -I -c 'import json,sys; print("|".join((f["title"] or "PDF") + (":code" if f["kind"] == "code" else "") for f in json.load(sys.stdin)["upcoming"][0]["files"]))')"
+curl -s -D "$dir/h" -o /dev/null -H 'Authorization: Bearer owner-token' "$K${file%/*}/bahncard"
+expect "the code sandboxed" 1 "$(grep -ci "^content-security-policy: sandbox; default-src 'none'" "$dir/h")"
+printf '<p>Your booking</p>' > "$dir/mail.html"
+expect "a mail" 200 "$(code -X PUT "$K/api/documents/db-ice597-2026-12-21/files/mail.html" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: text/html' --data-binary @"$dir/mail.html")"
+curl -s -D "$dir/h" -o /dev/null -H 'Authorization: Bearer owner-token' "$K${file%/*}/mail.html"
+expect "as UTF-8 HTML" 1 "$(grep -ci '^content-type: text/html; charset=utf-8' "$dir/h")"
+expect "a PDF named an image" 400 "$(code -X PUT "$K/api/files/x" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: image/png' --data-binary @"$dir/ticket.pdf")"
+expect "another agent cannot show the BahnCard" 404 "$(code -X PUT \
+  "$K/api/documents/db-ice597-2026-12-21/files/bc" -H 'Authorization: Bearer mail-token' \
+  -H 'Content-Type: application/json' -d '{"reusable": "bahncard"}')"
+expect "its agent deletes it" 200 "$(code -X DELETE -H "Authorization: Bearer $TOKEN" "$K/api/files/bahncard")"
+expect "and it is gone from the ticket" 404 "$(code -H 'Authorization: Bearer owner-token' \
+  "$K${file%/*}/bahncard")"
+
 expect "another agent cannot read it" 404 "$(code -H 'Authorization: Bearer mail-token' \
   "$K/api/documents/db-ice597-2026-12-21")"
 expect "nor open the file" 403 "$(code -H 'Authorization: Bearer mail-token' "$K$file")"
