@@ -81,3 +81,13 @@ test("without a token, every file is opened at its URL", () => {
   assert.strictEqual(openingFor({ type: "application/vnd.apple.pkpass" }, false), "navigate");
   assert.strictEqual(openingFor({ type: "text/html" }, false), "navigate");
 });
+
+test("only a PDF or a wallet pass is opened from memory, by its served type", () => {
+  const { blobTypeOf } = require("../static/files.js");
+  assert.strictEqual(blobTypeOf("application/pdf"), "application/pdf");
+  assert.strictEqual(blobTypeOf("Application/PDF; charset=binary"), "application/pdf");
+  assert.strictEqual(blobTypeOf("application/vnd.apple.pkpass"), "application/vnd.apple.pkpass");
+  assert.strictEqual(blobTypeOf("text/html"), null);
+  assert.strictEqual(blobTypeOf("image/svg+xml"), null);
+  assert.strictEqual(blobTypeOf(null), null);
+});

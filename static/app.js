@@ -214,7 +214,11 @@ function fileButton(file) {
       if (openingFor(file, !!token()) === "blob") {
         const res = await fetch(file.url, { headers: { Authorization: "Bearer " + token() } });
         if (!res.ok) throw new Error("the file is gone");
-        url = URL.createObjectURL(await res.blob());
+        // Only what the listing promised, as that type: the file may have been replaced since,
+        // and a blob takes the origin of this page, without the file's own CSP sandbox.
+        const type = blobTypeOf(res.headers.get("Content-Type"));
+        if (type === null || type !== blobTypeOf(file.type)) throw new Error("the file has changed; reload");
+        url = URL.createObjectURL(new Blob([await res.arrayBuffer()], { type }));
       } else {
         await announceOpening(file.url);
       }

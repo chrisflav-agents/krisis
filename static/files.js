@@ -68,11 +68,18 @@ function tabsFor(files) {
 // sandbox among them.
 const blobTypes = ["application/pdf", "application/vnd.apple.pkpass"];
 
+// The bare media type of a `Content-Type`, if it is one a file may be opened from memory as
+// (a PDF or a wallet pass); else null.
+function blobTypeOf(contentType) {
+  const type = String(contentType || "").split(";")[0].trim().toLowerCase();
+  return blobTypes.includes(type) ? type : null;
+}
+
 function openingFor(file, withToken) {
   const type = String(file.type || "").split(";")[0].trim().toLowerCase();
   return withToken && blobTypes.includes(type) ? "blob" : "navigate";
 }
 
 if (typeof module === "object") {
-  module.exports = { rendererFor, tabLabel, tabsFor, openingFor };
+  module.exports = { rendererFor, tabLabel, tabsFor, openingFor, blobTypeOf };
 }
