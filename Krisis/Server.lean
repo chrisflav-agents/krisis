@@ -248,7 +248,8 @@ def upload (ctx : AppContext) (source ext name : String) (r : Req) : ApiM ApiRes
     match ref with
     | some ref =>
       let ref ← fileName ref
-      refOutcome now (← ctx.dbM (Db.putRef · source ext name ref (if given then some info else none) now))
+      let info := if given then some info else none
+      refOutcome now (← ctx.dbM (Db.putRef · source ext name ref info now))
     | none => refOutcome now (← ctx.dbM (Db.describeFile · source ext name info now))
   else
     let type ← fileBytes r

@@ -117,10 +117,46 @@ def documentValidation (s : Suite) : IO Unit := do
   s.check "a PDF" (checkFile "application/pdf" pdf matches .ok _)
   s.check "HTML is not a PDF" (checkFile "application/pdf" "<html><script>".toUTF8
     matches .error _)
-  s.check "no HTML at all" (checkFile "text/html" "<html>".toUTF8 matches .error _)
+  s.eq "HTML, as named" (checkFile "text/html" "<html>".toUTF8).toOption (some "text/html")
   s.check "a pass is a ZIP" (checkFile "application/vnd.apple.pkpass"
     (ByteArray.mk #[0x50, 0x4b, 0x03, 0x04, 0]) matches .ok _)
   s.eq "a media type" (mediaType "Application/PDF; name=x") "application/pdf"
+  s.check "the type is the bytes', whatever is named" (checkFile "image/png" pdf matches .error _)
+  s.eq "a type left out is sniffed" (checkFile "" pdf).toOption (some "application/pdf")
+  s.eq "as is octet-stream" (checkFile "application/octet-stream; x=y" pdf).toOption
+    (some "application/pdf")
+  let png := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]
+  s.eq "a PNG" (checkFile "image/png" png).toOption (some "image/png")
+  s.check "text is not a PNG" (checkFile "image/png" "hello".toUTF8 matches .error _)
+  s.check "text needs its type named" (checkFile "" "hello".toUTF8 matches .error _)
+  s.eq "plain text" (checkFile "text/plain; charset=utf-8" "Seat 45\n".toUTF8).toOption
+    (some "text/plain")
+  s.check "text is UTF-8" (checkFile "text/plain" (ByteArray.mk #[0x41, 0xff, 0xfe])
+    matches .error _)
+  s.check "text has no NUL" (checkFile "text/html" (ByteArray.mk #[0x3c, 0, 0x3e])
+    matches .error _)
+  s.check "nor escapes" (checkFile "text/plain" "\x1b[2J".toUTF8 matches .error _)
+  s.eq "an SVG" (checkFile "image/svg+xml"
+    "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".toUTF8).toOption
+    (some "image/svg+xml")
+  s.check "an SVG is one" (checkFile "image/svg+xml" "<html></html>".toUTF8 matches .error _)
+  s.check "PDF bytes are not text" (checkFile "text/plain" pdf matches .error _)
+  s.check "no other type" (checkFile "application/x-msdownload" "MZ".toUTF8 matches .error _)
+  s.check "nor an empty file" (checkFile "text/plain" .empty matches .error _)
+  s.check "a code is an image" (({ kind := .code } : FileMeta).validate "image/png" matches .ok _
+    && ({ kind := .code } : FileMeta).validate "application/pdf" matches .error _)
+  s.check "a title is one short line"
+    (({ title := some "BahnCard" } : FileMeta).validate "image/png" matches .ok _ &&
+     ({ title := some "a\nb" } : FileMeta).validate "image/png" matches .error _ &&
+     ({ title := some (String.ofList (List.replicate 41 'x')) } : FileMeta).validate "image/png"
+       matches .error _)
+  s.check "a kind from the query"
+    ((FileMeta.ofQuery (fun k => if k == "kind" then some "code" else none)).toOption ==
+      some { kind := .code } &&
+     FileMeta.ofQuery (fun k => if k == "kind" then some "qr" else none) matches .error _)
+  s.check "an expiry ahead, not far"
+    (validateExpires (some 200) 100 matches .ok _ && validateExpires (some 100) 100 matches .error _
+     && validateExpires (some (100 + maxKeepAhead + 1)) 100 matches .error _)
   s.check "file names" (validFileName "ticket.pdf" && !validFileName ".htaccess" &&
     !validFileName "a/b" && !validFileName "")
 
@@ -457,7 +493,7 @@ def documentStore (s : Suite) : IO Unit := do
     | .ok d => s.eq "a file" (d.files.map (·.name), d.revision) (#["ticket.pdf"], 3)
     | _ => s.check "a file" false
     s.check "the owner opens it"
-      ((← Db.fileOf? db t.id "ticket.pdf").map (·.2.toList) == some pdf.toList)
+      ((← Db.fileOf? db t.id "ticket.pdf" 0).map (·.2.toList) == some pdf.toList)
     s.check "another agent cannot add to it"
       ((← Db.putFile db "mail" "m1" "x.pdf" "application/pdf" pdf 30002) matches .notFound)
     for i in [0:maxFiles - 1] do
@@ -471,7 +507,7 @@ def documentStore (s : Suite) : IO Unit := do
     | .ok d => s.eq "withdrawn, its files gone" (d.status, d.files.size) (.withdrawn, 0)
     | _ => s.check "withdrawn, its files gone" false
     s.check "off the list" (!(← up 30006).contains t.id)
-    s.check "its file too" (← Db.fileOf? db t.id "ticket.pdf").isNone
+    s.check "its file too" (← Db.fileOf? db t.id "ticket.pdf" 0).isNone
     s.check "pushing it again does not bring it back"
       ((← Db.push db "travel" "t1" ticket 30007) matches .withdrawn _)
     s.check "nor does withdrawing it twice"
@@ -480,9 +516,9 @@ def documentStore (s : Suite) : IO Unit := do
     let past ← pushOk db "travel" "past" { ticket with starts := 1000 } 100
     let _ ← Db.putFile db "travel" "past" "a.pdf" "application/pdf" pdf 100
     let _ ← Db.upcoming db (past.pushed.hideAt + Db.keepFilesSeconds - 1)
-    s.check "kept for a while" (← Db.fileOf? db past.id "a.pdf").isSome
+    s.check "kept for a while" (← Db.fileOf? db past.id "a.pdf" 0).isSome
     let _ ← Db.upcoming db (past.pushed.hideAt + Db.keepFilesSeconds)
-    s.check "then gone" (← Db.fileOf? db past.id "a.pdf").isNone
+    s.check "then gone" (← Db.fileOf? db past.id "a.pdf" 0).isNone
     s.check "no file for a past one"
       ((← Db.putFile db "travel" "past" "b.pdf" "application/pdf" pdf past.pushed.hideAt)
         matches .conflict _ _)
@@ -517,7 +553,7 @@ def documentStore (s : Suite) : IO Unit := do
     s.check "its files are purged on the next upload"
       ((← Db.putFile db "files" "c" "1.pdf" "application/pdf" pdf later
         (maxBytes := 2 * pdf.size)) matches .ok _)
-    s.check "and are gone" (← Db.fileOf? db old.id "1.pdf").isNone
+    s.check "and are gone" (← Db.fileOf? db old.id "1.pdf" 0).isNone
 
 instance : Repr Json := ⟨fun j _ => j.compress⟩
 
@@ -558,9 +594,9 @@ def documentApi (s : Suite) : IO Unit := do
     let r ← call travel .put "documents/trip-1/files/page.pdf" (bytes := "<html>".toUTF8)
       (type := "application/pdf")
     s.eq "not a PDF" (statusOf r) 400
-    let r ← call travel .put "documents/trip-1/files/page.html" (bytes := "<html>".toUTF8)
-      (type := "text/html")
-    s.eq "nor HTML" (statusOf r) 400
+    let r ← call travel .put "documents/trip-1/files/page.pdf" (bytes := pdf)
+      (type := "image/png")
+    s.eq "nor a PDF named a PNG" (statusOf r) 400
     let r ← call travel .put "documents/trip-1/files/..pdf" (bytes := pdf)
       (type := "application/pdf")
     s.eq "nor a dotted name" (statusOf r) 400
@@ -579,13 +615,20 @@ def documentApi (s : Suite) : IO Unit := do
     s.eq "a PDF opens in the browser's viewer, which a CSP sandbox turns off"
       (Server.fileHeaders "application/pdf")
       [("Content-Type", "application/pdf"), ("Cache-Control", "private, no-store"),
-       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
+       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"),
+       ("Content-Security-Policy", "frame-ancestors 'self'"),
        ("Referrer-Policy", "no-referrer")]
     s.eq "any other file is sandboxed" (Server.fileHeaders "image/png")
       [("Content-Type", "image/png"), ("Cache-Control", "private, no-store"),
-       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"),
-       ("Content-Security-Policy", "sandbox; default-src 'none'"),
+       ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "SAMEORIGIN"),
+       ("Content-Security-Policy", Server.sandboxedFile),
        ("Referrer-Policy", "no-referrer")]
+    s.check "and runs no script, framed by the page alone"
+      ((Server.sandboxedFile.splitOn "; ").take 2 == ["sandbox", "default-src 'none'"] &&
+       (Server.sandboxedFile.splitOn "script").length == 1 &&
+       Server.sandboxedFile.endsWith "frame-ancestors 'self'")
+    s.eq "text goes as UTF-8" ((Server.fileHeaders "text/html").head?)
+      (some ("Content-Type", "text/html; charset=utf-8"))
     s.eq "no other file" (statusOf (← call owner .get s!"upcoming/{id}/files/other.pdf")) 404
 
     -- Agents do not see or touch each other's.
@@ -638,6 +681,179 @@ def documentApi (s : Suite) : IO Unit := do
       (·.getObjValD "id" == callId))
     s.eq "no file for it" (statusOf (← call travel .put "documents/call/files/a.pdf" (bytes := pdf)
       (type := "application/pdf"))) 409
+
+/-- Files described, and reusable files: kept once, shown on many documents, the agent's alone. -/
+def reusableStore (s : Suite) : IO Unit := do
+  IO.println "files described, and reusable files, stored"
+  withTempDb fun db => do
+    let png := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]
+    let png2 := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2]
+    let pdf := "%PDF-1.7\n".toUTF8
+    let t ← pushOk db "travel" "t1" { ticket with starts := 1000 } 100
+    let _ ← Db.putFile db "travel" "t1" "ticket.png" "image/png" png 100
+      (info := { title := some "Ticket", kind := .code })
+    let _ ← Db.putFile db "travel" "t1" "a.pdf" "application/pdf" pdf 100
+    let d := (← Db.getDoc? db t.id).get!
+    s.eq "files in the order they came, described"
+      (d.files.map fun f => (f.name, f.title, f.kind))
+      #[("ticket.png", some "Ticket", .code), ("a.pdf", none, .file)]
+    -- Kept once.
+    match ← Db.putReusable db "travel" "bahncard" "image/png" png
+        { title := some "BahnCard", kind := .code } (some 5000) 100 with
+    | .ok r => s.eq "a reusable file" (r.name, r.size, r.expires) ("bahncard", png.size, some 5000)
+    | _ => s.check "a reusable file" false
+    s.eq "listed" ((← Db.reusableOf db "travel" 100).map (·.name)) #["bahncard"]
+    s.eq "the agent's alone" ((← Db.reusableOf db "mail" 100).map (·.name)) #[]
+    -- Shown on documents.
+    match ← Db.putRef db "travel" "t1" "bc" "bahncard" none 200 with
+    | .doc (.ok d) =>
+      s.eq "shown on a document, as it is described"
+        ((d.files.find? (·.name == "bc")).map fun f => (f.type, f.size, f.title, f.kind, f.reusable))
+        (some ("image/png", png.size, some "BahnCard", .code, some "bahncard"))
+    | _ => s.check "shown on a document" false
+    s.check "the owner opens it" ((← Db.fileOf? db t.id "bc" 200).map (·.2.toList) == some png.toList)
+    let t2 ← pushOk db "travel" "t2" { ticket with starts := 2000 } 100
+    let _ ← Db.putRef db "travel" "t2" "card" "bahncard" (some { title := some "Card" }) 200
+    s.eq "on another under its own title"
+      ((← Db.getDoc? db t2.id).get!.files.map (·.title)) #[some "Card"]
+    s.check "as a code, being an image"
+      ((← Db.putRef db "travel" "t2" "x" "bahncard" (some { kind := .code }) 200) matches .doc (.ok _))
+    let _ ← Db.putReusable db "travel" "doc" "application/pdf" pdf {} none 100
+    s.check "a PDF is no code"
+      ((← Db.putRef db "travel" "t2" "y" "doc" (some { kind := .code }) 200) matches .invalid _)
+    let _ ← pushOk db "mail" "m1" { ticket with starts := 1000 } 100
+    s.check "another agent cannot show it"
+      ((← Db.putRef db "mail" "m1" "bc" "bahncard" none 200) matches .noReusable)
+    s.check "nor a name it does not keep"
+      ((← Db.putRef db "travel" "t1" "z" "nothing" none 200) matches .noReusable)
+    -- A reference counts as a file of the document.
+    let _ ← Db.putFile db "travel" "t1" "c.pdf" "application/pdf" pdf 200
+    let _ ← Db.putFile db "travel" "t1" "d.pdf" "application/pdf" pdf 200
+    s.check s!"at most {maxFiles} files, references included"
+      ((← Db.putRef db "travel" "t1" "e" "doc" none 200) matches .doc (.conflict _ _))
+    -- Described anew.
+    let described ← Db.describeFile db "travel" "t1" "a.pdf" { title := some "PDF" } 300
+    let title := match described with
+      | .doc (.ok d) => (d.files.find? (·.name == "a.pdf")).map (·.title)
+      | _ => none
+    s.eq "described anew" title (some (some "PDF"))
+    s.check "a PDF is still no code"
+      ((← Db.describeFile db "travel" "t1" "a.pdf" { kind := .code } 300) matches .invalid _)
+    s.check "no such file"
+      ((← Db.describeFile db "travel" "t1" "none.pdf" {} 300) matches .doc .notFound)
+    -- Replaced: every document showing it shows the new one, at its next revision.
+    let before := (← Db.getDoc? db t.id).get!.revision
+    let _ ← Db.putReusable db "travel" "bahncard" "image/png" png2 { kind := .code } (some 5000) 400
+    s.check "replaced everywhere" ((← Db.fileOf? db t2.id "card" 400).map (·.2.toList) ==
+      some png2.toList)
+    s.eq "at the next revision" (← Db.getDoc? db t.id).get!.revision (before + 1)
+    -- The bytes count once, against the agent's.
+    s.check "within the bytes" ((← Db.putReusable db "small" "a" "image/png" png {} none 100
+      (maxBytes := 2 * png.size)) matches .ok _)
+    s.check "replacing takes no more" ((← Db.putReusable db "small" "a" "image/png" png {} none 100
+      (maxBytes := 2 * png.size)) matches .ok _)
+    let _ ← pushOk db "small" "s" ticket 100
+    s.check "with the documents' files" ((← Db.putFile db "small" "s" "x.png" "image/png" png 100
+      (maxBytes := 2 * png.size)) matches .ok _)
+    s.check "but no more" ((← Db.putReusable db "small" "b" "image/png" png {} none 100
+      (maxBytes := 2 * png.size)) matches .full)
+    let mut many := false
+    for i in [0:maxReusable + 1] do
+      if let .tooMany ← Db.putReusable db "many" s!"f{i}" "image/png" png {} none 100 then many := true
+    s.check s!"at most {maxReusable} reusable files" many
+    -- Expired: gone, from every document.
+    s.check "until it expires" (← Db.fileOf? db t.id "bc" 4999).isSome
+    s.check "not after" (← Db.fileOf? db t.id "bc" 5000).isNone
+    let _ ← Db.upcoming db 5000
+    s.eq "then gone" ((← Db.reusableOf db "travel" 5000).map (·.name)) #["doc"]
+    s.check "from its documents too"
+      (!(← Db.getDoc? db t.id).get!.files.any (·.name == "bc"))
+    -- Deleted.
+    let _ ← Db.putRef db "travel" "t2" "pdf" "doc" none 5000
+    s.check "deleted" (← Db.deleteReusable db "travel" "doc" 5001)
+    s.check "from its documents too" (!(← Db.getDoc? db t2.id).get!.files.any (·.name == "pdf"))
+    s.check "and only once" !(← Db.deleteReusable db "travel" "doc" 5001)
+
+/-- Reusable files and file descriptions by the API. -/
+def reusableApi (s : Suite) : IO Unit := do
+  IO.println "files described, and reusable files, by the API"
+  withTempDb fun conn => do
+    let config : Config :=
+      { ownerTokenHash := some (Crypto.sha256Hex "owner")
+        askers := #[{ name := "travel", tokenHash := Crypto.sha256Hex "t" },
+                    { name := "mail", tokenHash := Crypto.sha256Hex "m" }] }
+    let ctx : Server.AppContext := { config, db := ← Std.Mutex.new conn
+                                     endpoints := ← Std.Mutex.new none }
+    let travel := Server.Principal.asker config.askers[0]!
+    let mail := Server.Principal.asker config.askers[1]!
+    let owner := Server.Principal.owner false
+    let call (p : Server.Principal) (method : Std.Http.Method) (path : String)
+        (body : String := "") (bytes : ByteArray := .empty) (type : String := "")
+        (query : List (String × String) := []) :=
+      Server.runApi ctx p { method, segments := (path.splitOn "/").filter (!·.isEmpty), body
+                            bytes, header := fun k => if k == "content-type" then some type else none
+                            query := fun k => query.lookup k }
+    let json (r : Server.ApiResponse) (k : String) : Json := (r.body.getObjVal? k).toOption.getD .null
+    let now ← nowSeconds
+    let png := ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]
+    let body := (Json.mkObj [("kind", "ticket"), ("title", "ICE 597"),
+      ("starts", toJson (now + 3600))]).compress
+    let r ← call travel .put "documents/trip" body
+    let id := (json r "id").getStr?.toOption.getD ""
+    let r ← call travel .put "documents/trip/files/ticket.png" (bytes := png) (type := "image/png")
+      (query := [("title", "Ticket"), ("kind", "code")])
+    let f := (json r "files").getArrVal? 0 |>.toOption |>.getD .null
+    s.eq "a code, titled" (statusOf r, f.getObjValD "title", f.getObjValD "kind")
+      (200, Json.str "Ticket", Json.str "code")
+    s.eq "the type is sniffed" (statusOf (← call travel .put "documents/trip/files/x.png"
+      (bytes := png))) 200
+    s.eq "no PDF is a code" (statusOf (← call travel .put "documents/trip/files/t.pdf"
+      (bytes := "%PDF-1.7".toUTF8) (type := "application/pdf") (query := [("kind", "code")]))) 400
+    s.eq "no such kind" (statusOf (← call travel .put "documents/trip/files/y.png"
+      (bytes := png) (type := "image/png") (query := [("kind", "qr")]))) 400
+    let r ← call travel .put "documents/trip/files/x.png" "{\"title\": \"Seat plan\"}"
+      (type := "application/json")
+    s.eq "described anew" (statusOf r, ((json r "files").getArrVal? 1).toOption.map
+      (·.getObjValD "title")) (200, some (Json.str "Seat plan"))
+    s.eq "a description of no file" (statusOf (← call travel .put "documents/trip/files/n.png"
+      "{\"title\": \"x\"}" (type := "application/json"))) 404
+    -- Reusable.
+    let r ← call travel .put "files/bahncard" (bytes := png) (type := "image/png")
+      (query := [("title", "BahnCard"), ("kind", "code"), ("expires", toString (now + 86400))])
+    s.eq "kept" (statusOf r, json r "name", json r "kind") (200, Json.str "bahncard", Json.str "code")
+    s.eq "not expired already" (statusOf (← call travel .put "files/old" (bytes := png)
+      (type := "image/png") (query := [("expires", toString (now - 1))]))) 400
+    s.eq "nor as text" (statusOf (← call travel .put "files/t" (bytes := "<html>".toUTF8)
+      (type := "image/png"))) 400
+    s.eq "a bad name" (statusOf (← call travel .put "files/.x" (bytes := png)
+      (type := "image/png"))) 400
+    let r ← call travel .get "files"
+    s.eq "listed" ((json r "files").getArr?.toOption.map (·.map (·.getObjValD "name")))
+      (some #[Json.str "bahncard"])
+    s.eq "read" (json (← call travel .get "files/bahncard") "title") (Json.str "BahnCard")
+    let r ← call mail .get "files"
+    s.eq "not by another agent" (json r "files") (Json.arr #[])
+    s.eq "nor read" (statusOf (← call mail .get "files/bahncard")) 404
+    s.eq "nor deleted" (statusOf (← call mail .delete "files/bahncard")) 404
+    s.eq "the owner keeps none" (statusOf (← call owner .get "files")) 403
+    let r ← call travel .put "documents/trip/files/bc" "{\"reusable\": \"bahncard\"}"
+      (type := "application/json")
+    let bc := ((json r "files").getArr?.toOption.getD #[]).find? (·.getObjValD "name" == Json.str "bc")
+    s.eq "shown on a document" (statusOf r, bc.map (·.getObjValD "reusable"),
+      bc.map (·.getObjValD "title")) (200, some (Json.str "bahncard"), some (Json.str "BahnCard"))
+    let _ ← call mail .put "documents/mine" body
+    s.eq "not on another agent's" (statusOf (← call mail .put "documents/mine/files/bc"
+      "{\"reusable\": \"bahncard\"}" (type := "application/json"))) 404
+    let r ← call owner .get s!"upcoming/{id}/files/bc"
+    s.eq "the owner opens it" (statusOf r, r.file.map (·.1), r.file.map (·.2.toList))
+      (200, some "image/png", some png.toList)
+    let r ← call travel .delete "files/bahncard"
+    s.eq "deleted" (statusOf r) 200
+    s.eq "and gone from the document" (statusOf (← call owner .get s!"upcoming/{id}/files/bc")) 404
+    s.eq "and from the agent's" (statusOf (← call travel .get "files/bahncard")) 404
+    s.eq "a file body is a file's"
+      (Server.bodyLimit ["files", "x"], Server.bodyLimit ["documents", "x", "files", "y"])
+      (maxFileBytes, maxFileBytes)
 
 /-! ## Push messages: the cryptography, against the RFCs' examples -/
 
@@ -1167,6 +1383,9 @@ def migration (s : Suite) : IO Unit := do
   let path : System.FilePath := dir / s!"krisis-test-{← randomId}.db"
   try
     let old ← SQLite.openWith path .readWriteCreate
+    old.exec "CREATE TABLE document_file (document TEXT NOT NULL, name TEXT NOT NULL,
+      type TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL,
+      PRIMARY KEY (document, name))"
     old.exec "CREATE TABLE decision (id TEXT PRIMARY KEY, source TEXT NOT NULL,
       external_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
       options TEXT NOT NULL, link TEXT, due INTEGER, expires INTEGER, revision INTEGER NOT NULL,
@@ -1178,6 +1397,12 @@ def migration (s : Suite) : IO Unit := do
     s.eq "an old decision is normal" ((← Db.get? db "old").map (·.asked.urgency)) (some .normal)
     let d ← askOk db "ops" "q1" urgentQuestion 5
     s.eq "a new one urgent" ((← Db.get? db d.id).map (·.asked.urgency)) (some .urgent)
+    let t ← pushOk db "travel" "t" ticket 100
+    s.check "an old file table takes descriptions"
+      ((← Db.putFile db "travel" "t" "a.png" "image/png"
+        (ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) 100
+        (info := { kind := .code })) matches .ok _)
+    s.eq "described" ((← Db.getDoc? db t.id).map (·.files.map (·.kind))) (some #[.code])
   finally
     for suffix in ["", "-shm", "-wal"] do
       try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()
@@ -1195,6 +1420,8 @@ def main : IO UInt32 := do
   documentValidation s
   documentStore s
   documentApi s
+  reusableStore s
+  reusableApi s
   approvalApi s
   crypto s
   webPush s

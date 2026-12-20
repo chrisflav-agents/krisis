@@ -602,7 +602,8 @@ private def reusableRows (db : Conn) (source : String) (name : Option String) :
     IO (Array Reusable) := do
   let rows ← (← db query!"SELECT name, type, size, title, kind, expires, updated_at
     FROM reusable_file WHERE source = {source} AND ({name} IS NULL OR name = {name})
-    ORDER BY name" as (String × String × Int64 × Option String × String × Option Int64 × Int64)).toArray
+    ORDER BY name"
+    as (String × String × Int64 × Option String × String × Option Int64 × Int64)).toArray
   pure (rows.map fun (name, type, size, title, kind, expires, updatedAt) =>
     { name, type, size := size.toInt.toNat
       info := { title, kind := (FileKind.ofName? kind).getD .file }
