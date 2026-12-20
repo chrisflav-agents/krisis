@@ -159,7 +159,7 @@ An asker — its name is the `source` of what it asks:
 | `GET /api/asked` | its own, newest first |
 | `PUT /api/asked` | `{"open": [external ids]}`: everything else of its that is open is resolved |
 | `PUT /api/documents/<external_id>` | push a document, or push it again to update it (§7) |
-| `PUT /api/documents/<external_id>/files/<name>` | add or replace a file: the bytes, with their `Content-Type`, and `?title=…&kind=code` if it has a title or is a scan code; or, as JSON, `{"reusable": "<name>"}` (with a `title` and `kind` of its own, if it should not show the reusable file's), or `{"title", "kind"}` alone to describe the file of that name anew |
+| `PUT /api/documents/<external_id>/files/<name>` | add or replace a file: the bytes, with their `Content-Type`, and `?title=…&kind=code` if it has a title or is a scan code; or, as JSON, `{"reusable": "<name>"}` (with a `title` and `kind` of its own, if it should not show the reusable file's), or `{"title", "kind"}` alone to describe the file of that name anew, what is left out back to none and `file` |
 | `DELETE /api/documents/<external_id>/files/<name>` | remove a file |
 | `GET /api/documents/<external_id>` | one of its documents, `shown` saying whether the owner sees it |
 | `DELETE /api/documents/<external_id>` | withdraw, for good; its files are deleted |
