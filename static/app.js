@@ -198,8 +198,9 @@ function button(text, cls) {
 // file is fetched with it and opened from memory. The tab is opened at the tap, before the
 // fetch, so that no popup blocker stops it.
 function fileButton(file) {
+  const name = file.title || file.name;
   const text = file.type === "application/vnd.apple.pkpass" ? "Add to Apple Wallet"
-    : file.type === "application/pdf" ? "Open " + file.name : "Show " + file.name;
+    : file.type === "application/pdf" ? "Open " + name : "Show " + name;
   const a = button(text, file.type === "application/vnd.apple.pkpass" ? "wallet" : "file");
   a.href = file.url;
   a.addEventListener("click", async (event) => {
@@ -273,7 +274,7 @@ function groupOf(doc) {
   return "Later";
 }
 
-function fillActions(actions, doc) {
+function fillActions(actions, doc, files = doc.files) {
   // A pass first: on the way, adding it to the wallet is what is wanted most.
   const links = [...doc.links].sort((a, b) => (b.kind === "wallet") - (a.kind === "wallet"));
   for (const link of links) {
@@ -283,7 +284,7 @@ function fillActions(actions, doc) {
     actions.append(a);
     if (link.passcode) actions.append(passcode(link.passcode));
   }
-  for (const file of doc.files) actions.append(fileButton(file));
+  for (const file of files) actions.append(fileButton(file));
 }
 
 function renderDocument(doc) {
@@ -492,8 +493,10 @@ async function returned(path) {
   if (returning === path) returning = null;
 }
 
-// A document as a ticket: what it is, its images large -- a barcode is scanned off the screen --
-// and its buttons. Its files come from the device when they are kept there.
+// A document as a ticket: what it is, its files shown in place, one tab each, the first open --
+// a scan code large, to be scanned off the screen -- and its buttons. Its files come from the
+// device when they are kept there (the service worker answers for them, with the token if the
+// page signs in with one).
 function openTicket(doc) {
   const t = $("ticket");
   t.querySelector(".kind").textContent = doc.kind;
@@ -502,22 +505,119 @@ function openTicket(doc) {
   t.querySelector(".place").textContent = doc.place;
   t.querySelector(".place").hidden = !doc.place;
   t.querySelector(".note").textContent = doc.note;
-  const images = doc.files.filter((f) => f.type === "image/png" || f.type === "image/jpeg")
-    .map((f) => {
-      const img = document.createElement("img");
-      img.src = f.url;
-      img.alt = f.name;
-      return img;
+  const { tabs, buttons } = tabsFor(doc.files);
+  const list = t.querySelector(".tabs");
+  list.replaceChildren(...tabs.map((tab, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "tab");
+    b.textContent = tab.label;
+    b.addEventListener("click", () => showTab(tabs, i));
+    b.addEventListener("keydown", (event) => {
+      const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+      if (!step) return;
+      const next = (i + step + tabs.length) % tabs.length;
+      showTab(tabs, next);
+      list.children[next].focus();
     });
-  t.querySelector(".images").replaceChildren(...images);
+    return b;
+  }));
+  // One file needs no tabs.
+  list.hidden = tabs.length < 2;
+  t.querySelector(".panel").hidden = tabs.length === 0;
+  if (tabs.length) showTab(tabs, 0);
+  else {
+    t.querySelector(".panel").replaceChildren();
+    keepAwake(false);
+  }
   const actions = t.querySelector(".actions");
   actions.replaceChildren();
-  fillActions(actions, doc);
+  fillActions(actions, doc, buttons);
   if (!t.open) t.showModal();
 }
 
+function showTab(tabs, index) {
+  const t = $("ticket");
+  [...t.querySelector(".tabs").children].forEach((b, i) => {
+    b.setAttribute("aria-selected", String(i === index));
+    b.tabIndex = i === index ? 0 : -1;
+  });
+  const tab = tabs[index];
+  t.querySelector(".panel").replaceChildren(...filePanel(tab));
+  t.querySelector(".panel").setAttribute("aria-label", tab.label);
+  const code = tab.renderer === "code";
+  t.querySelector(".hint").hidden = !code;
+  keepAwake(code);
+}
+
+// What shows a file in place: nothing of it is ever set as markup of the page's. An image runs
+// nothing in an <img>; a frame shows a PDF in the browser's own viewer, or HTML sandboxed, both
+// served as exactly their type, HTML with a CSP sandbox besides.
+function filePanel(tab) {
+  const { file, renderer } = tab;
+  if (renderer === "code" || renderer === "image") {
+    const img = document.createElement("img");
+    img.src = file.url;
+    img.alt = tab.label;
+    img.className = renderer;
+    if (renderer === "image") return [img];
+    const ground = document.createElement("div");
+    ground.className = "code-ground";
+    ground.append(img);
+    return [ground];
+  }
+  if (renderer === "pdf" || renderer === "html") {
+    const frame = document.createElement("iframe");
+    frame.className = renderer;
+    frame.title = tab.label;
+    frame.referrerPolicy = "no-referrer";
+    // HTML: no scripts, no forms, no popups, an origin of its own.
+    if (renderer === "html") frame.setAttribute("sandbox", "");
+    frame.src = file.url;
+    // A PDF in a frame shows its first page only on some phones: the whole of it in a tab.
+    return renderer === "pdf" ? [frame, fileButton(file)] : [frame];
+  }
+  const pre = document.createElement("pre");
+  pre.className = "text";
+  pre.textContent = "…";
+  const headers = token() ? { Authorization: "Bearer " + token() } : {};
+  fetch(file.url, { headers })
+    .then((res) => (res.ok ? res.text() : Promise.reject(new Error(res.status))))
+    .then((text) => { pre.textContent = text; })
+    .catch(() => { pre.textContent = "The file could not be loaded."; });
+  return [pre];
+}
+
+// The screen kept on while a code is shown, where the browser can (the Screen Wake Lock API);
+// the browser lets go of it when the page is hidden, so it is asked for again when it is back.
+let wakeLock = null;
+let wantAwake = false;
+
+async function keepAwake(on) {
+  wantAwake = on;
+  if (!on) {
+    if (wakeLock) wakeLock.release().catch(() => {});
+    wakeLock = null;
+    return;
+  }
+  if (!("wakeLock" in navigator) || (wakeLock && !wakeLock.released)) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    if (!wantAwake) keepAwake(false);
+  } catch (e) {
+    // Not allowed now (hidden, low battery): the hint still says what to do.
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && wantAwake && $("ticket").open) keepAwake(true);
+});
+
 $("ticket").querySelector(".close").addEventListener("click", () => $("ticket").close());
 $("ticket").addEventListener("close", () => {
+  keepAwake(false);
+  // A frame of a closed ticket shows nothing and should hold nothing.
+  $("ticket").querySelector(".panel").replaceChildren();
   if (location.hash.startsWith("#document=")) history.replaceState(null, "", location.pathname);
 });
 

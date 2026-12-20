@@ -3,12 +3,12 @@
 // their buttons where the platform has them. Questions need the network: they are never kept.
 "use strict";
 
-const shell = "krisis-shell-v2";
+const shell = "krisis-shell-v3";
 const documents = "krisis-documents";
 // The owner's token, where the page signs in with one rather than a session, and this device's
 // label: what the worker needs of the page's to act for it.
 const auth = "krisis-auth";
-const shellFiles = ["/", "/app.js", "/return.js", "/style.css", "/manifest.webmanifest",
+const shellFiles = ["/", "/app.js", "/return.js", "/files.js", "/style.css", "/manifest.webmanifest",
   "/icon-192.png", "/badge-96.png"];
 
 self.addEventListener("install", (event) => {
@@ -119,11 +119,15 @@ async function keepFiles(data) {
 }
 
 // A file: from the device if it is kept there -- a ticket opens at once, network or not -- and
-// else from the network.
+// else from the network. A frame of the ticket (a PDF, a mail) or a tab opening a file is a
+// navigation, which cannot be given headers: it is fetched anew, with the token.
 async function file(request) {
   const hit = await (await caches.open(documents)).match(new URL(request.url).pathname);
   if (hit) return hit;
-  return fetch(request.mode === "navigate" ? request : await withToken(request));
+  if (request.mode === "navigate") {
+    return fetch(await withToken(new Request(request.url, { credentials: "same-origin" })));
+  }
+  return fetch(await withToken(request));
 }
 
 // Notifications.
