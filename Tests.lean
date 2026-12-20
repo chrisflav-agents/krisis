@@ -487,7 +487,7 @@ def documentStore (s : Suite) : IO Unit := do
     s.eq "pushed again unchanged: the same revision" same.revision 2
     let other ← pushOk db "mail" "t1" ticket 100
     s.check "another agent's t1 is another document" (other.id != t.id)
-    s.eq "an agent lists its own" ((← Db.docsOfSource db "mail").map (·.id)) #[other.id]
+    s.eq "an agent lists its own" ((← Db.docsOfSource db "mail" 100).map (·.id)) #[other.id]
     let pdf := "%PDF-1.7\n".toUTF8
     match ← Db.putFile db "travel" "t1" "ticket.pdf" "application/pdf" pdf 30002 with
     | .ok d => s.eq "a file" (d.files.map (·.name), d.revision) (#["ticket.pdf"], 3)
@@ -693,7 +693,7 @@ def reusableStore (s : Suite) : IO Unit := do
     let _ ← Db.putFile db "travel" "t1" "ticket.png" "image/png" png 100
       (info := { title := some "Ticket", kind := .code })
     let _ ← Db.putFile db "travel" "t1" "a.pdf" "application/pdf" pdf 100
-    let d := (← Db.getDoc? db t.id).get!
+    let d := (← Db.getDoc? db t.id 100).get!
     s.eq "files in the order they came, described"
       (d.files.map fun f => (f.name, f.title, f.kind))
       #[("ticket.png", some "Ticket", .code), ("a.pdf", none, .file)]
@@ -715,7 +715,7 @@ def reusableStore (s : Suite) : IO Unit := do
     let t2 ← pushOk db "travel" "t2" { ticket with starts := 2000 } 100
     let _ ← Db.putRef db "travel" "t2" "card" "bahncard" (some { title := some "Card" }) 200
     s.eq "on another under its own title"
-      ((← Db.getDoc? db t2.id).get!.files.map (·.title)) #[some "Card"]
+      ((← Db.getDoc? db t2.id 200).get!.files.map (·.title)) #[some "Card"]
     s.check "as a code, being an image"
       ((← Db.putRef db "travel" "t2" "x" "bahncard" (some { kind := .code }) 200) matches .doc (.ok _))
     let _ ← Db.putReusable db "travel" "doc" "application/pdf" pdf {} none 100
@@ -742,11 +742,11 @@ def reusableStore (s : Suite) : IO Unit := do
     s.check "no such file"
       ((← Db.describeFile db "travel" "t1" "none.pdf" {} 300) matches .doc .notFound)
     -- Replaced: every document showing it shows the new one, at its next revision.
-    let before := (← Db.getDoc? db t.id).get!.revision
+    let before := (← Db.getDoc? db t.id 300).get!.revision
     let _ ← Db.putReusable db "travel" "bahncard" "image/png" png2 { kind := .code } (some 5000) 400
     s.check "replaced everywhere" ((← Db.fileOf? db t2.id "card" 400).map (·.2.toList) ==
       some png2.toList)
-    s.eq "at the next revision" (← Db.getDoc? db t.id).get!.revision (before + 1)
+    s.eq "at the next revision" (← Db.getDoc? db t.id 400).get!.revision (before + 1)
     -- The bytes count once, against the agent's.
     s.check "within the bytes" ((← Db.putReusable db "small" "a" "image/png" png {} none 100
       (maxBytes := 2 * png.size)) matches .ok _)
@@ -764,14 +764,17 @@ def reusableStore (s : Suite) : IO Unit := do
     -- Expired: gone, from every document.
     s.check "until it expires" (← Db.fileOf? db t.id "bc" 4999).isSome
     s.check "not after" (← Db.fileOf? db t.id "bc" 5000).isNone
+    s.check "listed until it expires" ((← Db.getDoc? db t.id 4999).get!.files.any (·.name == "bc"))
+    s.check "not listed after, before it is purged"
+      (!(← Db.getDoc? db t.id 5000).get!.files.any (·.name == "bc"))
     let _ ← Db.upcoming db 5000
     s.eq "then gone" ((← Db.reusableOf db "travel" 5000).map (·.name)) #["doc"]
     s.check "from its documents too"
-      (!(← Db.getDoc? db t.id).get!.files.any (·.name == "bc"))
+      (!(← Db.getDoc? db t.id 5000).get!.files.any (·.name == "bc"))
     -- Deleted.
     let _ ← Db.putRef db "travel" "t2" "pdf" "doc" none 5000
     s.check "deleted" (← Db.deleteReusable db "travel" "doc" 5001)
-    s.check "from its documents too" (!(← Db.getDoc? db t2.id).get!.files.any (·.name == "pdf"))
+    s.check "from its documents too" (!(← Db.getDoc? db t2.id 5001).get!.files.any (·.name == "pdf"))
     s.check "and only once" !(← Db.deleteReusable db "travel" "doc" 5001)
 
 /-- Reusable files and file descriptions by the API. -/
@@ -1402,7 +1405,7 @@ def migration (s : Suite) : IO Unit := do
       ((← Db.putFile db "travel" "t" "a.png" "image/png"
         (ByteArray.mk #[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) 100
         (info := { kind := .code })) matches .ok _)
-    s.eq "described" ((← Db.getDoc? db t.id).map (·.files.map (·.kind))) (some #[.code])
+    s.eq "described" ((← Db.getDoc? db t.id 100).map (·.files.map (·.kind))) (some #[.code])
   finally
     for suffix in ["", "-shm", "-wal"] do
       try IO.FS.removeFile s!"{path}{suffix}" catch _ => pure ()

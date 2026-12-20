@@ -123,6 +123,16 @@ without the sandbox, because browsers show PDFs with a built-in viewer that the 
 off; it still goes out as exactly `application/pdf` after its first bytes are checked, with
 `frame-ancestors 'self'` as its whole CSP.
 
+Signed in with a token, the page opens a file in a tab one of two ways. A PDF or a wallet pass
+it fetches with the token and opens from memory (a `blob:` URL). That URL is krisis's own origin
+and keeps none of the file's headers, so nothing else is ever opened that way: HTML, an SVG or
+text opened from memory could run as krisis itself. Every other file the page opens at its URL,
+which the service worker answers with the token and the server's headers, the sandbox among
+them. No tab the page opens gets it as its opener. The service worker sends the token with what
+krisis's pages fetch and with their frames (only krisis's pages may frame a file, and browsers
+keep other sites' frames from its caches), but with a tab only when the page has told it, just
+before, that it opens that file: a link on another site to a file's URL gets no token.
+
 An approval is shown with krisis's own words about a security key, so it is the one thing that
 must not come from just anyone: an asker lists approvals only if the configuration gives it an
 `approvalOrigin`, and only with links under it. Agents ask questions. Approvals are never

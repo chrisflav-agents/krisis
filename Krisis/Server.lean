@@ -260,11 +260,11 @@ def documentRoutes (ctx : AppContext) (source : String) (r : Req) : ApiM ApiResp
   let now ← liftIO nowSeconds
   match r.method, r.segments with
   | .get, ["documents"] =>
-    let ds ← ctx.dbM (Db.docsOfSource · source)
+    let ds ← ctx.dbM (Db.docsOfSource · source now)
     ok (Json.mkObj [("documents", Json.arr (ds.map (·.toJson now)))])
   | .put, ["documents", e] => push ctx source (← externalId e) r
   | .get, ["documents", e] =>
-    let some d ← ctx.dbM (Db.findDoc? · source (← externalId e)) | fail (.notFound "no such document")
+    let some d ← ctx.dbM (Db.findDoc? · source (← externalId e) now) | fail (.notFound "no such document")
     ok (d.toJson now)
   | .delete, ["documents", e] =>
     docOutcome now (← ctx.dbM (Db.withdrawDoc · source (← externalId e) now))
