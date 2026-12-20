@@ -127,7 +127,7 @@ def documentValidation (s : Suite) : IO Unit := do
 def approvalReturn (s : Suite) : IO Unit := do
   IO.println "the way back from an approval"
   let o := "https://krisis.example.org"
-  let back := "return=https%3A%2F%2Fkrisis.example.org%2F%23decision-d1"
+  let back := "return=https%3A%2F%2Fkrisis.example.org%2F%3Fdecision%3Dd1"
   s.eq "no query" (returnLink "https://kleis.example/.kleis/approve/ab12" o "d1")
     s!"https://kleis.example/.kleis/approve/ab12?{back}"
   s.eq "after the link's own query"
@@ -142,10 +142,12 @@ def approvalReturn (s : Suite) : IO Unit := do
   s.eq "a fragment and no query" (returnLink "https://kleis.example/a#top" o "d1")
     s!"https://kleis.example/a?{back}#top"
   s.eq "the id is encoded" (returnLink "https://kleis.example/a" o "a b&c")
-    "https://kleis.example/a?return=https%3A%2F%2Fkrisis.example.org%2F%23decision-a%20b%26c"
+    "https://kleis.example/a?return=https%3A%2F%2Fkrisis.example.org%2F%3Fdecision%3Da%20b%26c"
   s.eq "a return already named stays"
     (returnLink "https://kleis.example/a?return=https%3A%2F%2Fx.example" o "d1")
     "https://kleis.example/a?return=https%3A%2F%2Fx.example"
+  s.check "no fragment, which kleis drops: the decision is in the query"
+    (!(returnLink "https://kleis.example/a" o "d1").contains '#')
   s.eq "a name ending in return is not one"
     (returnLink "https://kleis.example/a?noreturn=1" o "d1")
     s!"https://kleis.example/a?noreturn=1&{back}"
@@ -194,6 +196,7 @@ def config (s : Suite) : IO Unit := do
 def page (s : Suite) : IO Unit := do
   IO.println "page"
   s.eq "the script" (Server.staticFile ["app.js"]) "app.js"
+  s.eq "the way back read" (Server.staticFile ["return.js"]) "return.js"
   s.eq "the style" (Server.staticFile ["style.css"]) "style.css"
   s.eq "the root" (Server.staticFile []) "index.html"
   s.eq "an absolute path is the page" (Server.staticFile ["/etc/hostname"]) "index.html"
@@ -637,6 +640,44 @@ def documentApi (s : Suite) : IO Unit := do
       (type := "application/pdf"))) 409
 
 /-! ## Push messages: the cryptography, against the RFCs' examples -/
+
+/-- Back from kleis's approval page: the approval found by kleis's id, which is its external id
+    under an asker that lists approvals, and by no one else. -/
+def approvalApi (s : Suite) : IO Unit := do
+  IO.println "approvals by kleis's id, by the API"
+  withTempDb fun conn => do
+    let config : Config :=
+      { ownerTokenHash := some (Crypto.sha256Hex "owner")
+        publicOrigin := some "https://krisis.example.org"
+        askers := #[{ name := "ops", tokenHash := Crypto.sha256Hex "o" },
+                    { name := "kleis", tokenHash := Crypto.sha256Hex "k"
+                      approvalOrigin := some "https://approvals.example.org" }] }
+    let ctx : Server.AppContext := { config, db := ← Std.Mutex.new conn
+                                     endpoints := ← Std.Mutex.new none }
+    let ops := Server.Principal.asker config.askers[0]!
+    let kleis := Server.Principal.asker config.askers[1]!
+    let owner := Server.Principal.owner false
+    let call (p : Server.Principal) (method : Std.Http.Method) (path : String) :=
+      Server.runApi ctx p { method, segments := (path.splitOn "/").filter (!·.isEmpty), body := ""
+                            bytes := .empty, header := fun _ => none }
+    let str (r : Server.ApiResponse) (k : String) : String :=
+      ((r.body.getObjVal? k).toOption.bind (·.getStr?.toOption)).getD ""
+    let now ← nowSeconds
+    let d ← askOk conn "kleis" "ab12" approval now
+    let _ ← askOk conn "ops" "q1" question now
+    let r ← call owner .get "approvals/ab12"
+    s.eq "found by kleis's id" (statusOf r, str r "id", str r "status") (200, d.id, "open")
+    s.eq "with its way back"
+      (str r "decide_link") s!"https://approvals.example.org/approve/00ff?return=\
+        https%3A%2F%2Fkrisis.example.org%2F%3Fdecision%3D{d.id}"
+    let _ ← Db.apply conn d.id .resolve (now + 1)
+    let r ← call owner .get "approvals/ab12"
+    s.eq "and what became of it" (str r "status") "resolved"
+    s.eq "a question is no approval" (statusOf (← call owner .get "approvals/q1")) 404
+    s.eq "nor is an id nobody used" (statusOf (← call owner .get "approvals/ff00")) 404
+    s.eq "nor a malformed one" (statusOf (← call owner .get "approvals/a%20b")) 400
+    s.eq "an asker does not read it" (statusOf (← call kleis .get "approvals/ab12")) 403
+    s.eq "nor does another" (statusOf (← call ops .get "approvals/ab12")) 403
 
 def b64 (s : String) : ByteArray := (Encoding.unbase64url s).getD .empty
 def hex (b : ByteArray) : String := Crypto.toHex b
@@ -1154,6 +1195,7 @@ def main : IO UInt32 := do
   documentValidation s
   documentStore s
   documentApi s
+  approvalApi s
   crypto s
   webPush s
   policy s
